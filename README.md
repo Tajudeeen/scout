@@ -71,3 +71,13 @@ For details see [Pi’s official SDK network configuration](https://github.com/p
 - PostgreSQL serializes workflow mutations with a transaction-level advisory lock to keep claim and review races predictable across instances. Review throughput before changing to narrower locks. Use perimeter rate limiting for multi-instance deployment because the app’s in-memory limits are per instance.
 - Visual similarity uses a 64-bit gradient fingerprint against the latest 500 fingerprinted evidence records. It can miss crops and flag similar shelves. Reviewers decide whether a submission meets the rubric. Older records continue to support exact matches.
 - A paying Abuja batch and repeat demand still need to be demonstrated. Test the registered Pi Browser domain, the private bucket, and a live Mainnet transfer before enabling the corresponding services for real work.
+
+## Deploy the container and validate the Pi domain
+
+Build with `docker build -t scout .`. The container runs as an unprivileged user on port 3000. Configure your host to terminate HTTPS, forward traffic to that port, and check `GET /readyz`. The readiness endpoint checks the database. `GET /healthz` reports whether the process responds.
+
+For a hosted test deployment, configure `SCOUT_ORIGIN` with its HTTPS origin, `DATABASE_URL` for an isolated test database, and `SCOUT_PI_SANDBOX=1` for a registered Sandbox app. Set a separate private test bucket and run the archive command with matching configuration. Verify an uploaded photo remains accessible only to authorized accounts after archiving.
+
+For a local Pi Sandbox session, leave `SCOUT_MODE` unset and use `SCOUT_PI_SANDBOX=1` with `SCOUT_ORIGIN=http://localhost:3000` and a separate `SCOUT_DB` path. Register that same development URL in the [Pi Developer Portal](https://develop.pinet.com). Test with sandbox accounts and sample data.
+
+For a hosted domain, set `SCOUT_PI_VALIDATION_KEY` to the public token supplied by the Pi Developer Portal. Scout serves it at `/validation-key.txt`. Check that the public URL returns that exact token before triggering verification. See [Pi’s production app access instructions](https://developers.minepi.com/docs/build-first-app/Production).

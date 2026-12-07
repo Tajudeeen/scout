@@ -13,10 +13,14 @@ const cookieName = 'scout_session';
 const ipBuckets = new Map();
 const port = Number(process.env.PORT || 3000);
 const demo = process.env.SCOUT_MODE === 'demo';
+const piSandbox = !demo && process.env.SCOUT_PI_SANDBOX === '1';
+const validationKey = demo ? '' : process.env.SCOUT_PI_VALIDATION_KEY?.trim();
+if (validationKey && !/^[!-~]{1,512}$/.test(validationKey)) throw new Error('Set the exact Pi domain validation key.');
 if (!demo && !process.env.SCOUT_ORIGIN) throw new Error('Set SCOUT_ORIGIN to the public HTTPS origin.');
 const origin = new URL(process.env.SCOUT_ORIGIN || `http://127.0.0.1:${port}`).origin;
-if (!demo && !origin.startsWith('https://')) throw new Error('Set SCOUT_ORIGIN to the public HTTPS origin.');
-if (demo && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin)) throw new Error('Demo mode is local only.');
+const loopback = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin);
+if (!demo && !origin.startsWith('https://') && !(piSandbox && loopback)) throw new Error('Set SCOUT_ORIGIN to the public HTTPS origin.');
+if (demo && !loopback) throw new Error('Demo mode is local only.');
 if (demo && process.env.SCOUT_DB) throw new Error('Demo mode uses its own database. Omit SCOUT_DB.');
 const path = demo ? './data/demo.sqlite' : process.env.SCOUT_DB || './data/scout.sqlite';
 const databaseUrl = !demo && process.env.DATABASE_URL;
@@ -24,7 +28,7 @@ if (databaseUrl && process.env.SCOUT_DB) throw new Error('Choose DATABASE_URL or
 process.umask(0o077);
 if (!databaseUrl) mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 const piVerification = !demo && process.env.SCOUT_PI_VERIFY_MAINNET==='1';
-if (piVerification && process.env.SCOUT_PI_SANDBOX==='1') throw new Error('Disable Pi Mainnet verification in Sandbox.');
+if (piVerification && piSandbox) throw new Error('Disable Pi Mainnet verification in Sandbox.');
 const storage = demo ? null : objectStore();
 const db = databaseUrl ? await postgresStore(databaseUrl) : sqliteStore(path);
 const d = makeDomain(db,Date.now,piVerification ? {piAccount,verify:piVerifier()} : null);
@@ -204,9 +208,10 @@ const server = createServer(async (req,res) => {
   res.setHeader('X-Content-Type-Options','nosniff');
   res.setHeader('Referrer-Policy','no-referrer');
   res.setHeader('Permissions-Policy','camera=(self), geolocation=(), microphone=()');
-  res.setHeader('Content-Security-Policy',"default-src 'none'; script-src 'self' https://sdk.minepi.com; style-src 'self'; img-src 'self' blob:; connect-src 'self' https://*.minepi.com; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+  const frames = piSandbox ? 'https://sandbox.minepi.com' : "'none'";
+  res.setHeader('Content-Security-Policy',`default-src 'none'; script-src 'self' https://sdk.minepi.com; style-src 'self'; img-src 'self' blob:; connect-src 'self' https://*.minepi.com; form-action 'self'; frame-ancestors ${frames}; base-uri 'none'`);
   res.setHeader('Cache-Control','no-store');
-  if (!demo) res.setHeader('Strict-Transport-Security','max-age=31536000');
+  if (origin.startsWith('https://')) res.setHeader('Strict-Transport-Security','max-age=31536000');
   try {
     check((req.url || '').startsWith('/') && !req.url.startsWith('//'),'Bad request.');
     const index = req.url.indexOf('?');
@@ -214,7 +219,18 @@ const server = createServer(async (req,res) => {
     url.search = index < 0 ? '' : req.url.slice(index+1);
     if (url.pathname === '/scout.css') return reply(res,200,'text/css; charset=utf-8',stylesheet);
     if (url.pathname === '/scout.js') return reply(res,200,'text/javascript; charset=utf-8',client);
+    if (req.method === 'GET' && url.pathname === '/validation-key.txt' && validationKey) {
+      return reply(res,200,'text/plain; charset=utf-8',validationKey);
+    }
     if (url.pathname === '/healthz') return reply(res,200,'application/json','{"ok":true}');
+    if (req.method === 'GET' && url.pathname === '/readyz') {
+      try {
+        await d.one('SELECT 1');
+        return reply(res,200,'application/json','{"ok":true}');
+      } catch {
+        return reply(res,503,'application/json','{"ok":false}');
+      }
+    }
     user = await d.one('SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires>?',sessionId(req),Date.now());
     if (req.method === 'POST') return await post(req,res,user,url);
     check(req.method === 'GET','Method not allowed.',405);
@@ -249,4 +265,4 @@ const server = createServer(async (req,res) => {
 });
 server.requestTimeout = 20_000;
 server.headersTimeout = 10_000;
-server.listen(port,demo ? '127.0.0.1' : process.env.BIND_HOST || '127.0.0.1',() => console.log(`Scout running in ${demo ? 'demo' : 'live'} mode on port ${port}`));
+server.listen(port,loopback ? '127.0.0.1' : process.env.BIND_HOST || '127.0.0.1',() => console.log(`Scout running in ${demo ? 'demo' : 'live'} mode on port ${port}`));
