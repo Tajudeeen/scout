@@ -74,7 +74,7 @@ export async function postgresStore(url, pool = new pg.Pool({
     await transaction(async () => {
       const client = current.getStore();
       await client.query('CREATE TABLE IF NOT EXISTS scout_migrations (version INTEGER PRIMARY KEY)');
-      for (const version of [1,2]) {
+      for (const version of [1,2,3]) {
         const existing = await client.query('SELECT version FROM scout_migrations WHERE version=$1',[version]);
         if (existing.rows.length) continue;
         const name = String(version).padStart(3,'0');

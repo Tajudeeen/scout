@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { PGlite } from '@electric-sql/pglite';
 import { makeDomain, hash } from '../domain.js';
 import { postgresStore } from '../persistence.js';
-import { archiveEvidence, gradientHash, purgeEvidence, similar } from '../evidence.js';
+import { archiveEvidence, gradientHash, loadEvidencePhoto, purgeEvidence, similar, startEvidenceArchive } from '../evidence.js';
 import { piAccount, piVerifier, settlementMemo } from '../settlement.js';
 import { render } from '../views.js';
 
@@ -66,6 +67,10 @@ test('PostgreSQL workflow, retryable private storage and Pi reconciliation',asyn
       assert.equal(checksum,hash(bytes));
       objects.set(key,Buffer.from(bytes));
     },
+    async get(key) {
+      if (outage) throw Error('Storage offline');
+      return objects.get(key);
+    },
     async remove(key) {
       if (outage) throw Error('Storage offline');
       objects.delete(key);
@@ -97,11 +102,22 @@ test('PostgreSQL workflow, retryable private storage and Pi reconciliation',asyn
     {mime:'image/jpeg',bytes,fingerprint:'a123456789abcdef'});
   await assert.rejects(archiveEvidence(db,storage),/offline/);
   assert.notEqual((await d.one('SELECT photo FROM evidence WHERE submission=?',submission)).photo,null);
-  outage = false;
-  assert.equal(await archiveEvidence(db,storage),1);
-  const archive = await d.one('SELECT object_key,photo FROM evidence WHERE submission=?',submission);
+  let retry = false;
+  let archived = 0;
+  const stop = startEvidenceArchive(db,storage,{intervalMs:15,logger:{
+    warn(event) { retry = event.event==='evidence_archive_retry'; outage = false; },
+    info(event) { archived += event.count; },
+  }});
+  try {
+    for (let i=0; i<100 && !archived; i++) await delay(15);
+    assert.equal(retry,true);
+    assert.equal(archived,1);
+  } finally { stop(); }
+  const archive = await d.one('SELECT object_key,photo,hash FROM evidence WHERE submission=?',submission);
   assert.equal(archive.photo,null);
-  assert.deepEqual(objects.get(archive.object_key),bytes);
+  assert.deepEqual(await loadEvidencePhoto(archive,storage),bytes);
+  await assert.rejects(loadEvidencePhoto({...archive,hash:hash('wrong')},storage),{status:503});
+  await assert.rejects(loadEvidencePhoto(archive,null),{status:503});
   assert.equal(await archiveEvidence(db,storage),0);
 
   await d.review(reviewer,submission,form({decision:'accepted',reason:'Rubric met'}));

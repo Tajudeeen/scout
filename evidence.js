@@ -113,6 +113,39 @@ export async function archiveEvidence(db,storage,limit=25) {
   return archived;
 }
 
+export function startEvidenceArchive(db,storage,{intervalMs=30_000,logger=console}={}) {
+  if (!storage) throw new Error('Configure a private bucket before enabling automatic evidence archiving.');
+  let running = false;
+  async function tick() {
+    if (running) return;
+    running = true;
+    try {
+      const count = await archiveEvidence(db,storage,5);
+      if (count) logger.info({event:'evidence_archived',count});
+    } catch (error) {
+      logger.warn({event:'evidence_archive_retry',type:error.name});
+    } finally {
+      running = false;
+    }
+  }
+  const timer = setInterval(tick,intervalMs);
+  timer.unref();
+  void tick();
+  return () => clearInterval(timer);
+}
+
+export async function loadEvidencePhoto(image,storage) {
+  check(image?.photo || image?.object_key,'Photo unavailable.',404);
+  check(image.photo || storage,'The stored photo is temporarily unavailable.',503);
+  try {
+    const bytes = image.photo || await storage.get(image.object_key);
+    if (hash(bytes)===image.hash) return bytes;
+  } catch {
+    // Archived photos may be temporarily unavailable while the provider recovers.
+  }
+  throw new InputError('The stored photo is temporarily unavailable.',503);
+}
+
 export async function purgeEvidence(db,storage,cutoff,now=Date.now(),limit=100) {
   const eligible = `SELECT e.submission,e.version,e.object_key,e.hash FROM evidence e JOIN submissions s ON s.id=e.submission
     LEFT JOIN disputes d ON d.submission=s.id AND d.resolution IS NULL

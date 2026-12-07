@@ -93,5 +93,12 @@ export function openDatabase(path) {
       PRAGMA user_version = 2;
       COMMIT;`);
   }
+  if (version < 3) {
+    db.exec(`BEGIN IMMEDIATE;
+      ALTER TABLE assignments ADD COLUMN price_currency TEXT;
+      UPDATE assignments SET price_currency='NGN' WHERE template='price';
+      PRAGMA user_version = 3;
+      COMMIT;`);
+  }
   return db;
 }

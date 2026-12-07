@@ -6,7 +6,7 @@ import { postgresStore, sqliteStore } from './persistence.js';
 import { makeDomain, check, InputError, field, hash, day, roles } from './domain.js';
 import { render, errorPage, csv } from './views.js';
 import { piAccount, piVerifier } from './settlement.js';
-import { archiveEvidence, maxPhoto, normalizeImage, objectStore, purgeEvidence } from './evidence.js';
+import { archiveEvidence, loadEvidencePhoto, maxPhoto, normalizeImage, objectStore, purgeEvidence, startEvidenceArchive } from './evidence.js';
 
 const maxBody = maxPhoto + 64 * 1024;
 const cookieName = 'scout_session';
@@ -14,11 +14,23 @@ const ipBuckets = new Map();
 const port = Number(process.env.PORT || 3000);
 const demo = process.env.SCOUT_MODE === 'demo';
 const piSandbox = !demo && process.env.SCOUT_PI_SANDBOX === '1';
+const sandboxRoles = new Map();
+if (piSandbox && process.env.SCOUT_PI_SANDBOX_ROLES) {
+  const values = JSON.parse(process.env.SCOUT_PI_SANDBOX_ROLES);
+  if (!values || Array.isArray(values) || typeof values !== 'object') throw new Error('Set SCOUT_PI_SANDBOX_ROLES to a JSON object.');
+  for (const [uid,role] of Object.entries(values)) {
+    if (!uid || uid.length>180 || uid!==uid.trim() || !roles.includes(role)) throw new Error('Invalid Sandbox Pi user ID or Scout role.');
+    sandboxRoles.set('pi:'+uid,role);
+  }
+}
 const validationKey = demo ? '' : process.env.SCOUT_PI_VALIDATION_KEY?.trim();
 if (validationKey && !/^[!-~]{1,512}$/.test(validationKey)) throw new Error('Set the exact Pi domain validation key.');
 const configuredOrigin = process.env.SCOUT_ORIGIN || (piSandbox ? process.env.RENDER_EXTERNAL_URL : undefined);
 if (!demo && !configuredOrigin) throw new Error('Set SCOUT_ORIGIN to the public HTTPS origin.');
 const origin = new URL(configuredOrigin || `http://127.0.0.1:${port}`).origin;
+const httpsOrigin = origin.startsWith('https://');
+const cookiePolicy = piSandbox && httpsOrigin ? 'SameSite=None; Secure; Partitioned' :
+  httpsOrigin ? 'SameSite=Lax; Secure' : 'SameSite=Lax';
 const loopback = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin);
 if (!demo && !origin.startsWith('https://') && !(piSandbox && loopback)) throw new Error('Set SCOUT_ORIGIN to the public HTTPS origin.');
 if (demo && !loopback) throw new Error('Demo mode is local only.');
@@ -31,6 +43,8 @@ if (!databaseUrl) mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 const piVerification = !demo && process.env.SCOUT_PI_VERIFY_MAINNET==='1';
 if (piVerification && piSandbox) throw new Error('Disable Pi Mainnet verification in Sandbox.');
 const storage = demo ? null : objectStore();
+const autoArchive = !demo && process.env.SCOUT_EVIDENCE_AUTO_ARCHIVE==='1';
+if (autoArchive && !storage) throw new Error('Configure a private bucket to enable automatic evidence archiving.');
 const db = databaseUrl ? await postgresStore(databaseUrl) : sqliteStore(path);
 const d = makeDomain(db,Date.now,piVerification ? {piAccount,verify:piVerifier()} : null);
 const getUser = id => d.one('SELECT * FROM users WHERE id=?',id);
@@ -91,7 +105,7 @@ async function sendSession(res,user,old) {
     await d.run('DELETE FROM sessions WHERE expires<=? OR token=?',Date.now(),old);
     await d.run('INSERT INTO sessions VALUES(?,?,?)',hash(token),user.id,Date.now()+day);
   });
-  res.setHeader('Set-Cookie',`${cookieName}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400${demo ? '' : '; Secure'}`);
+  res.setHeader('Set-Cookie',`${cookieName}=${token}; Path=/; HttpOnly; ${cookiePolicy}; Max-Age=86400`);
 }
 function throttle(req, key, maximum) {
   const now = Date.now();
@@ -127,8 +141,11 @@ async function post(req,res,user,url) {
       result = await fetch('https://api.minepi.com/v2/me',{headers:{Authorization:`Bearer ${token}`},signal:AbortSignal.timeout(7000),redirect:'error'});
     } catch { throw new InputError('Pi sign-in is temporarily unavailable.',503); }
     check(result.ok,'Pi sign-in could not be verified. Sign in again.',result.status >= 500 ? 503 : 401);
-    const pi = await result.json();
-    check(typeof pi.uid === 'string' && pi.uid.length > 0 && pi.uid.length <= 180,'Pi returned an invalid identity.',401);
+    let pi;
+    try { pi = await result.json(); }
+    catch { throw new InputError('Pi returned an unreadable sign-in response. Try again.',503); }
+    check(typeof pi?.uid === 'string' && pi.uid.length > 0 && pi.uid.length <= 180 && pi.uid===pi.uid.trim(),
+      'Pi returned an invalid identity.',401);
     const id = 'pi:'+pi.uid;
     const name = typeof pi.username === 'string' ? pi.username.slice(0,100) : 'Contributor';
     await d.run(`INSERT INTO users(id,name,role) VALUES(?,?,'contributor')
@@ -149,7 +166,7 @@ async function post(req,res,user,url) {
   check(user,'Sign in to continue.',401);
   if (pathname === '/logout') {
     await d.run('DELETE FROM sessions WHERE token=?',sessionId(req));
-    res.setHeader('Set-Cookie',`${cookieName}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${demo ? '' : '; Secure'}`);
+    res.setHeader('Set-Cookie',`${cookieName}=; Path=/; HttpOnly; ${cookiePolicy}; Max-Age=0`);
     return redirect(res,'/');
   }
   if (pathname === '/safety/report') {
@@ -233,6 +250,7 @@ const server = createServer(async (req,res) => {
       }
     }
     user = await d.one('SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires>?',sessionId(req),Date.now());
+    if (user && sandboxRoles.has(user.id)) user = {...user,role:sandboxRoles.get(user.id)};
     if (req.method === 'POST') return await post(req,res,user,url);
     check(req.method === 'GET','Method not allowed.',405);
     const evidence = url.pathname.match(/^\/evidence\/([\da-f-]{36})\/(\d+)$/);
@@ -241,10 +259,7 @@ const server = createServer(async (req,res) => {
       const version = Number(evidence[2]);
       check(user.id !== s.buyer || version === s.version,'Evidence is restricted.',403);
       const image = await d.one('SELECT mime,photo,object_key,hash FROM evidence WHERE submission=? AND version=? AND purged_at IS NULL',s.id,version);
-      check(image?.photo || image?.object_key,'Photo unavailable.',404);
-      check(image.photo || storage,'The stored photo is temporarily unavailable.',503);
-      const bytes = image.photo || await storage.get(image.object_key);
-      check(hash(bytes)===image.hash,'The stored photo is temporarily unavailable.',503);
+      const bytes = await loadEvidencePhoto(image,storage);
       return reply(res,200,image.mime,bytes);
     }
     const report = url.pathname.match(/^\/report\/([\da-f-]{36})\.csv$/);
@@ -266,4 +281,7 @@ const server = createServer(async (req,res) => {
 });
 server.requestTimeout = 20_000;
 server.headersTimeout = 10_000;
-server.listen(port,loopback ? '127.0.0.1' : process.env.BIND_HOST || '127.0.0.1',() => console.log(`Scout running in ${demo ? 'demo' : 'live'} mode on port ${port}`));
+server.listen(port,loopback ? '127.0.0.1' : process.env.BIND_HOST || '127.0.0.1',() => {
+  console.log(`Scout running in ${demo ? 'demo' : 'live'} mode on port ${port}`);
+  if (autoArchive) server.once('close',startEvidenceArchive(db,storage));
+});

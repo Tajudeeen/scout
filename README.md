@@ -1,6 +1,6 @@
 # Scout
 
-Scout coordinates retail price, stock and public storefront checks in Abuja. Buyers agree on a batch, contributors submit a structured observation and photo, reviewers check the evidence, and buyers pay contributors directly.
+Scout coordinates retail price, stock and public storefront checks across locations. Buyers agree on a batch, contributors submit a structured observation and photo, reviewers check the evidence, and buyers pay contributors directly.
 
 ## Run locally
 
@@ -26,7 +26,7 @@ The tests cover the contributor workflow, a last-slot race, private evidence and
 2. The buyer drafts a batch using one of three templates and records the agreed commitment. An admin verifies the commitment and safe scope before publication. The slot count caps submissions, so rejected results may require a follow-up batch.
 3. Contributors acknowledge the safety rules, browse work by area and terms, and reserve one slot for up to two hours. The server stores timestamped, versioned observations and re-encoded photos. An exact match or similar visual fingerprint is shown to reviewers as a flag.
 4. Reviewers accept, request clarification or reject with a reason. A second reviewer handles an appeal. The buyer can see accepted evidence and export accepted observations.
-5. Following an external payment, the buyer enters a provider reference. An administrator checks the provider's independent record for the actual recipient and amount before recording it as paid. A reference alone leaves the payment awaiting confirmation. Available routes in the pilot are NGN bank transfer and direct Pi transfer, subject to an actual agreed and tested route.
+5. Following an external payment, the buyer enters a provider reference. An administrator checks the provider's independent record for the actual recipient and amount before recording it as paid. A reference alone leaves the payment awaiting confirmation. Available routes in the pilot are bank transfer in a supported reward currency and direct Pi transfer, subject to an actual agreed and tested route.
 
 Scout keeps its own status records. It does not hold money, provide escrow, create transfers, or quote a fiat conversion rate.
 
@@ -70,7 +70,7 @@ For details see [Pi’s official SDK network configuration](https://github.com/p
 
 - PostgreSQL serializes workflow mutations with a transaction-level advisory lock to keep claim and review races predictable across instances. Review throughput before changing to narrower locks. Use perimeter rate limiting for multi-instance deployment because the app’s in-memory limits are per instance.
 - Visual similarity uses a 64-bit gradient fingerprint against the latest 500 fingerprinted evidence records. It can miss crops and flag similar shelves. Reviewers decide whether a submission meets the rubric. Older records continue to support exact matches.
-- A paying Abuja batch and repeat demand still need to be demonstrated. Test the registered Pi Browser domain, the private bucket, and a live Mainnet transfer before enabling the corresponding services for real work.
+- A paying pilot batch and repeat demand still need to be demonstrated. Test the registered Pi Browser domain, the private bucket, and a live Mainnet transfer before enabling the corresponding services for real work.
 
 ## Deploy the container and validate the Pi domain
 
@@ -86,4 +86,8 @@ For a hosted domain, set `SCOUT_PI_VALIDATION_KEY` to the public token supplied 
 
 [Deploy the Scout Blueprint](https://render.com/deploy?repo=https://github.com/Tajudeeen/scout) and review the two Free resources before applying it. It creates an isolated Docker web service and a private Render PostgreSQL database in Frankfurt. Scout uses Render's assigned HTTPS URL as its origin in Sandbox mode. Deploy updates manually and let the web service sleep between tests to conserve shared workspace hours.
 
-Use sample data. Render's free PostgreSQL database expires 30 days after creation. Configure the Pi Sandbox in the Developer Portal using the assigned HTTPS URL. If the portal requests domain verification, set `SCOUT_PI_VALIDATION_KEY` in the web service and redeploy. Configure a separate private bucket only when ready to exercise evidence archiving.
+Use sample data. Render's free PostgreSQL database expires 30 days after creation. Configure the Pi Sandbox in the Developer Portal using the assigned HTTPS URL. If the portal requests domain verification, set `SCOUT_PI_VALIDATION_KEY` in the web service and redeploy. For evidence archiving, connect a separate private test bucket and set `SCOUT_EVIDENCE_AUTO_ARCHIVE=1`. Scout checks for staged photos on startup and every 30 seconds while the web service is running. It handles up to five photos per pass and retries after a failed write. The reviewer’s evidence panel shows whether the photo is staged or archived. Check that a signed-in reviewer can still open the photo after archiving and that a signed-out request is denied. The worker sends no wake-up requests to Render.
+
+The public homepage and task intake accept locations in any country. Enter the city and country in each task's area field, and set deadlines in UTC. For shelf checks, select the observed price currency separately from the contributor reward currency. Existing shelf-price records keep NGN, and existing deadlines keep their stored timestamps. Agree on availability and payment arrangements for the locations involved before publishing.
+
+To assign test roles on Render without shell access, sign in through the registered Pi Sandbox, then revisit `/signin` to see your own verified Pi user ID. In the Sandbox web service's environment, set `SCOUT_PI_SANDBOX_ROLES` to a JSON object such as `{"first-test-uid":"buyer","second-test-uid":"reviewer","third-test-uid":"admin"}` and redeploy. Use distinct test accounts. The mapping only applies in Sandbox mode to identities verified by Pi, and removing a mapping removes its override on the next deployment. Manage live roles separately through the operator CLI.

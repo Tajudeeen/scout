@@ -1,10 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
 
 export const templates = {
-  price: { name: 'Retail price check', prompt: 'Displayed price in NGN (numbers only)', photo: 'Frame the shelf label so the item and price are legible.' },
+  price: { name: 'Retail price check', prompt: 'Displayed price (numbers only)', photo: 'Frame the shelf label so the item and price are legible.' },
   stock: { name: 'Stock availability', prompt: 'Stock status', options: ['In stock', 'Out of stock'], photo: 'Show the item on the shelf, or the empty shelf and its product label.' },
   business: { name: 'Public business status', prompt: 'Observed status', options: ['Open', 'Closed', 'Unable to confirm'], photo: 'From a public area, frame the storefront sign without people or plates.' },
 };
+export const priceCurrencies = Intl.supportedValuesOf('currency')
+  .filter(code => !code.startsWith('X') || ['XAF','XCD','XCG','XOF','XPF'].includes(code));
+export const rewardAssets = [...priceCurrencies.filter(currency =>
+  new Intl.NumberFormat('en',{style:'currency',currency}).resolvedOptions().maximumFractionDigits<=2),'PI'];
 export const reviewReasons = ['Evidence unreadable', 'Wrong location or item', 'Required detail missing', 'Evidence reused', 'Privacy concern', 'Rubric met'];
 export const roles = ['contributor', 'buyer', 'reviewer', 'admin'];
 export class InputError extends Error {
@@ -41,7 +45,7 @@ export function makeDomain(db, clock = Date.now, settlement = null) {
     return row;
   }
   async function submission(id) {
-    const row = await one(`SELECT s.*, c.contributor, a.buyer, a.title, a.reward, a.asset, a.route, a.brief, a.template,
+    const row = await one(`SELECT s.*, c.contributor, a.buyer, a.title, a.reward, a.asset, a.route, a.brief, a.template, a.price_currency,
       p.status AS payment_status, p.reference, d.id AS dispute, d.reason AS appeal, b.network AS settlement_network
       FROM submissions s JOIN claims c ON c.id=s.claim JOIN assignments a ON a.id=c.assignment
       LEFT JOIN settlements p ON p.submission=s.id LEFT JOIN settlement_bindings b ON b.submission=s.id LEFT JOIN disputes d ON d.submission=s.id AND d.resolution IS NULL
@@ -61,18 +65,25 @@ export function makeDomain(db, clock = Date.now, settlement = null) {
     const template = field(form,'template');
     const asset = field(form,'asset');
     const route = field(form,'route');
-    const deadlineText = field(form,'deadline');
-    const deadline = Date.parse(deadlineText + '+01:00');
-    check(Object.hasOwn(templates, template), 'Choose a task template.');
-    check((asset === 'NGN' && route === 'Bank transfer') || (asset === 'PI' && route === 'Direct Pi transfer'), 'Choose a matching asset and payment route.');
-    check(/^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(deadlineText) && deadline > clock() && deadline <= clock() + 90*day, 'Set a deadline within the next 90 days (Abuja time).');
+    const legacy = !form.has('deadline_utc');
+    const deadlineText = field(form,legacy?'deadline':'deadline_utc');
+    const wallTime = Date.parse(deadlineText+'Z');
+    const deadline = legacy ? wallTime-hour : wallTime;
+    check(Object.hasOwn(templates,template),'Choose a task template.');
+    const currency = template==='price' ? (legacy ? 'NGN' : field(form,'price_currency',3)) : null;
+    check(!currency || priceCurrencies.includes(currency),'Choose the currency shown on the price label.');
+    check(rewardAssets.includes(asset) && route===(asset==='PI'?'Direct Pi transfer':'Bank transfer'),'Choose a matching asset and payment route.');
+    check(Number.isFinite(wallTime) && new Date(wallTime).toISOString().slice(0,16)===deadlineText &&
+      deadline > clock() && deadline <= clock()+90*day,'Set a valid UTC deadline within the next 90 days.');
     const amount = field(form,'reward');
-    check(/^\d{1,7}(\.\d{1,2})?$/.test(amount) && Number(amount) > 0, 'Enter a positive reward with up to two decimals.');
+    const decimals = asset==='PI' ? 2 : new Intl.NumberFormat('en',{style:'currency',currency:asset}).resolvedOptions().maximumFractionDigits;
+    check(/^\d{1,7}(\.\d{1,2})?$/.test(amount) && Number(amount)>0 && (amount.split('.')[1]?.length || 0)<=decimals,
+      'Enter a positive reward with the correct decimal precision for its currency.');
     return transaction(async () => {
-      await run(`INSERT INTO assignments (id,buyer,template,title,area,brief,reward,asset,route,quantity,minutes,review_hours,deadline)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, id,user.id,template,field(form,'title'),field(form,'area',80),
+      await run(`INSERT INTO assignments (id,buyer,template,title,area,brief,reward,asset,route,quantity,minutes,review_hours,deadline,price_currency)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, id,user.id,template,field(form,'title'),field(form,'area',80),
         field(form,'brief',2000),Math.round(Number(amount)*100),asset,route,integer(form,'quantity',1,100),
-        integer(form,'minutes',5,180),integer(form,'review_hours',1,168),deadline);
+        integer(form,'minutes',5,180),integer(form,'review_hours',1,168),deadline,currency);
       await audit(user,'draft.created',id);
       return id;
     });
@@ -104,10 +115,15 @@ export function makeDomain(db, clock = Date.now, settlement = null) {
     return (await one(`SELECT count(*) AS used FROM claims
       WHERE assignment=? AND (status='submitted' OR (status='claimed' AND expires>?))`,id,clock())).used;
   }
-  async function feed() {
+  async function feed({area='',template='',asset='',min=0,maxMinutes=180} = {}) {
+    const pattern = '%'+area.replace(/[!%_]/g,character=>'!'+character)+'%';
     return all(`SELECT * FROM (SELECT a.*, (SELECT count(*) FROM claims c WHERE c.assignment=a.id AND
       (c.status='submitted' OR (c.status='claimed' AND c.expires>?))) AS used
-      FROM assignments a WHERE a.status='published' AND a.deadline>?) available WHERE used<quantity ORDER BY deadline LIMIT 100`,clock(),clock());
+      FROM assignments a WHERE a.status='published' AND a.deadline>?
+        AND lower(a.area) LIKE lower(?) ESCAPE '!'
+        AND (?='' OR a.template=?) AND (?='' OR a.asset=?)
+        AND a.reward>=? AND a.minutes<=?) available WHERE used<quantity ORDER BY deadline LIMIT 100`,
+      clock(),clock(),pattern,template,template,asset,asset,asset ? Math.round(min*100) : 0,maxMinutes);
   }
   async function claim(user,id) {
     role(user,'contributor');
@@ -150,7 +166,7 @@ export function makeDomain(db, clock = Date.now, settlement = null) {
       const answer = field(form,'answer',100);
       const notes = field(form,'notes',600,true);
       const options = templates[a.template].options;
-      check(options ? options.includes(answer) : /^\d{1,9}(\.\d{1,2})?$/.test(answer) && Number(answer)>0,'Enter a valid observation.');
+      check(options ? options.includes(answer) : /^\d{1,9}(\.\d{1,4})?$/.test(answer) && Number(answer)>0,'Enter a valid observation.');
       const submissionId = prior?.id ?? randomUUID();
       const version = (prior?.version ?? 0)+1;
       if (prior) {

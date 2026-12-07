@@ -1,11 +1,11 @@
 import { settlementMemo } from './settlement.js';
 import { similar } from './evidence.js';
-import { check, hash, templates, reviewReasons } from './domain.js';
+import { check, hash, templates, reviewReasons, priceCurrencies, rewardAssets } from './domain.js';
 
 const e = value => String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
-const dateFormat = new Intl.DateTimeFormat('en-NG',{timeZone:'Africa/Lagos',dateStyle:'medium',timeStyle:'short'});
-const date = value => dateFormat.format(value);
-const reward = (amount,asset) => `${(amount/100).toLocaleString('en-NG',{maximumFractionDigits:2})} ${e(asset)}`;
+const dateFormat = new Intl.DateTimeFormat('en-GB',{timeZone:'UTC',dateStyle:'medium',timeStyle:'short'});
+const date = value => dateFormat.format(value)+' UTC';
+const reward = (amount,asset) => `${(amount/100).toLocaleString('en',{maximumFractionDigits:2})} ${e(asset)}`;
 const statusLabels = {pending:'Awaiting approval',submitted:'Awaiting review',clarification:'Needs clarification',accepted:'Accepted',rejected:'Rejected',published:'Available',paused:'Paused',draft:'Draft',paid:'Paid',failed:'Verification failed'};
 const tag = state => `<span class="tag ${e(state)}">${e(statusLabels[state] || state)}</span>`;
 const submit = label => `<button type="submit">${label}</button>`;
@@ -13,39 +13,39 @@ const button = (url,label,style='') => `<a class="button ${style}" href="${url}"
 const form = (path,content,multipart=false) => `<form method="post" action="${path}"${multipart?' enctype="multipart/form-data"':''}>${content}</form>`;
 const input = (name,label,attrs='required') => `<label>${label}<input name="${name}" ${attrs}></label>`;
 const textarea = (name,label,limit,required=true) => `<label>${label}<textarea name="${name}" maxlength="${limit}" ${required?'required':''}></textarea></label>`;
-const select = (name,label,options) => `<label>${label}<select name="${name}" required><option value="">Choose one</option>${options.map(option=>{ const [value,text] = Array.isArray(option)?option:[option,option];return `<option value="${e(value)}">${e(text)}</option>`; }).join('')}</select></label>`;
+const select = (name,label,options,required=true) => `<label>${label}<select name="${name}"${required?' required':''}><option value="">Choose one</option>${options.map(option=>{ const [value,text] = Array.isArray(option)?option:[option,option];return `<option value="${e(value)}">${e(text)}</option>`; }).join('')}</select></label>`;
 const panel = (title,content) => `<section class="panel"><h2>${title}</h2>${content}</section>`;
 const heading = (title,sub='') => `<header class="page-title"><h1>${title}</h1>${sub ? `<p>${sub}</p>` : ''}</header>`;
 const terms = '<p>Only work in public or permitted areas. Follow store photography rules. Leave immediately if conditions feel unsafe. Keep faces, plates, documents and private information out of photos and notes.</p>';
 
 function layout(title,body,user,demo,{pi=false}={}) {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="Scout coordinates evidence-backed local retail checks in Abuja."><title>${e(title)} · Scout</title><link rel="stylesheet" href="/scout.css">${pi?'<script defer src="https://sdk.minepi.com/pi-sdk.js"></script>':''}<script defer src="/scout.js"></script></head>
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="Scout coordinates evidence-backed local retail checks."><title>${e(title)} · Scout</title><link rel="stylesheet" href="/scout.css">${pi?'<script defer src="https://sdk.minepi.com/pi-sdk.js"></script>':''}<script defer src="/scout.js"></script></head>
   <body><a class="skip" href="#main">Skip to content</a><header class="bar"><div class="wrap top">
   <a class="brand" href="/" aria-label="Scout home"><span class="mark" aria-hidden="true">⌖</span>scout</a>
   <nav aria-label="Main">${user ? `<a href="/work">Workspace</a>${user.role === 'contributor'?'<a href="/earnings">Earnings</a>':''}${form('/logout','<button class="link-button">Sign out</button>')}` : '<a href="/business">For businesses</a><a href="/signin">Sign in</a>'}</nav></div></header>
   ${demo ? '<div class="demo">Demo workspace · Simulated activity and settlement only</div>' : ''}
   <main id="main" class="wrap">${body}</main>
-  <footer class="wrap footer"><a class="brand" href="/">scout</a><span>Abuja, Nigeria</span><a href="/safety">Safety &amp; help</a><a href="/privacy">Privacy</a></footer></body></html>`;
+  <footer class="wrap footer"><a class="brand" href="/">scout</a><a href="/safety">Safety &amp; help</a><a href="/privacy">Privacy</a></footer></body></html>`;
 }
 function landing() {
-  return `<section class="hero"><div><p class="eyebrow">ABUJA PILOT</p><h1>Find out what’s<br>happening on<br>the ground<span>.</span></h1>
+  return `<section class="hero"><div><h1>Find out what’s<br>happening on<br>the ground<span>.</span></h1>
   <p class="intro">Scout helps businesses check shelf prices, stock and storefront status with evidence collected by local contributors.</p>
   <div class="actions">${button('/work','Find tasks')} ${button('/business','Request a pilot','secondary')}</div></div>
   <aside class="example"><div class="example-top"><span class="mark" aria-hidden="true">⌖</span><span class="tag sample">Sample deliverable</span></div>
   <h2>A shelf price check</h2><p>One product. One store. A photo of the shelf label.</p>
-  <dl><div><dt>Area</dt><dd>Wuse 2, Abuja</dd></div><div><dt>Observation</dt><dd>Displayed price in NGN</dd></div><div><dt>Evidence</dt><dd>Readable item and price label</dd></div><div><dt>Delivery</dt><dd>Reviewed result and CSV</dd></div></dl></aside></section>
+  <dl><div><dt>Area</dt><dd>Specified store location</dd></div><div><dt>Observation</dt><dd>Displayed price and currency</dd></div><div><dt>Evidence</dt><dd>Readable item and price label</dd></div><div><dt>Delivery</dt><dd>Reviewed result and CSV</dd></div></dl></aside></section>
   <section class="steps"><h2>How Scout works</h2><div class="grid"><article><h3>Agree on the task</h3><p>Buyers specify what to check, where to check it and how much accepted work pays.</p></article><article><h3>Collect evidence</h3><p>Contributors reserve a task and submit the requested observation and photo.</p></article><article><h3>Review and settle</h3><p>A reviewer checks the evidence. The buyer pays the contributor directly for accepted work.</p></article></div></section>`;
 }
 function signIn(demo,user) {
-  if (user) return heading('You’re signed in',e(user.name))+button('/work','Open workspace');
+  if (user) return heading('You’re signed in',e(user.name))+(process.env.SCOUT_PI_SANDBOX==='1' && user.id.startsWith('pi:') ? `<p>Your Sandbox Pi user ID: <code>${e(user.id.slice(3))}</code></p>` : '')+button('/work','Open workspace');
   if (demo) return heading('Choose a demo account','Switch roles to try the pilot workflow. Demo records stay on this machine.')+
     `<div class="grid">${[['contributor','Contributor'],['alternate','Second contributor'],['buyer','Buyer'],['reviewer','Reviewer'],['admin','Administrator']].map(([id,label])=>panel(label,form('/demo',`<input type="hidden" name="account" value="${id}">${submit('Open workspace')}`))).join('')}</div>`;
-  return heading('Sign in to Scout','Open this page in Pi Browser to sign in.') + panel('Continue with Pi',`<p>Scout requests your Pi username and verifies your Pi user ID to create a session.</p>
+  return heading('Sign in to Scout',process.env.SCOUT_PI_SANDBOX==='1' ? 'Open Scout through your registered Pi Sandbox to test sign-in.' : 'Open this page in Pi Browser to sign in.') + panel('Continue with Pi',`<p>Scout requests your Pi username and verifies your Pi user ID to create a session.</p>
   <button id="pi-login" type="button" data-sandbox="${process.env.SCOUT_PI_SANDBOX === '1'?'true':'false'}">Continue with Pi</button><p id="pi-status" role="status" aria-live="polite"></p><noscript>JavaScript is required for Pi sign-in.</noscript>`);
 }
 function buyerPage(sent) {
-  return heading('Request an Abuja pilot','Get a small batch of reviewed observations for the stores or locations you need to check.')+
-    `<div class="split">${panel('Tell us what you need',sent?'<p role="status">Your pilot request was received.</p>':form('/pilot',input('organization','Organization','maxlength="160" required')+input('email','Work email','type="email" maxlength="254" required')+textarea('scope','What would you like checked?',1600)+submit('Request pilot')))}
+  return heading('Request a pilot','Get a small batch of reviewed observations for the stores or locations you need to check.')+
+    `<div class="split">${panel('Tell us what you need',sent?'<p role="status">Your pilot request was received.</p>':form('/pilot',input('organization','Organization','maxlength="160" required')+input('email','Work email','type="email" maxlength="254" required')+textarea('scope','What should we check, and in which city and country?',1600)+submit('Request pilot')))}
     ${panel('What you receive','<p>Each reviewed record contains a structured answer and supporting evidence. Before publication, we agree on the scope, acceptance rubric, reward, deadline and direct payment route.</p><p>Pricing depends on the number of locations, time per check and review requirements.</p>')}</div>`;
 }
 function assignmentCard(a) {
@@ -57,25 +57,24 @@ async function contribution(d,user,url) {
   const area = (url.searchParams.get('area') || '').slice(0,80);
   const template = url.searchParams.get('template') || '';
   const asset = url.searchParams.get('asset') || '';
-  const min = Number(url.searchParams.get('min') || 0);
-  const maxMinutes = Number(url.searchParams.get('minutes') || 180);
-  const items = (await d.feed()).filter(a => (!area || a.area.toLowerCase().includes(area.toLowerCase())) &&
-    (!template || a.template === template) && (!asset || a.asset === asset) && a.reward/100 >= min && a.minutes <= maxMinutes);
+  const min = Math.min(9999999.99,Math.max(0,Number(url.searchParams.get('min')) || 0));
+  const maxMinutes = Math.min(180,Math.max(5,Number(url.searchParams.get('minutes')) || 180));
+  const items = await d.feed({area,template,asset,min,maxMinutes});
   const claims = await d.all(`SELECT c.*,a.title,s.id AS submission,s.status AS result
     FROM claims c JOIN assignments a ON a.id=c.assignment LEFT JOIN submissions s ON s.claim=c.id
     WHERE c.contributor=? ORDER BY c.created DESC LIMIT 100`,user.id);
   return heading('Find tasks','Browse available work and check the evidence and payment terms before claiming.')+
-  (!user.onboarded ? panel('Set up your coverage area',terms+form('/onboarding',input('area','Where can you work?','placeholder="e.g. Wuse, Abuja" maxlength="80" required')+'<label class="check"><input type="checkbox" name="safety" value="yes" required> I understand the safety and evidence guidelines.</label>'+submit('Save and continue'))) : '')+
-  `<form class="filters" action="/work"><label>Area<input name="area" value="${e(area)}" placeholder="${e(user.area || 'Abuja')}"></label><label>Task type<select name="template"><option value="">All types</option>${Object.entries(templates).map(([key,value])=>`<option value="${key}" ${key===template?'selected':''}>${value.name}</option>`).join('')}</select></label>
-  <label>Reward asset<select name="asset"><option value="">Any asset</option>${['NGN','PI'].map(item=>`<option ${item===asset?'selected':''}>${item}</option>`).join('')}</select></label><label>Minimum reward<input name="min" type="number" min="0" step="0.01" value="${e(url.searchParams.get('min'))}"></label><label>Maximum minutes<input name="minutes" type="number" min="5" max="180" value="${e(url.searchParams.get('minutes') || '180')}"></label><button>Filter</button></form>
+  (!user.onboarded ? panel('Set up your coverage area',terms+form('/onboarding',input('area','Where can you work?','placeholder="City or district, country" maxlength="80" required')+'<label class="check"><input type="checkbox" name="safety" value="yes" required> I understand the safety and evidence guidelines.</label>'+submit('Save and continue'))) : '')+
+  `<form class="filters" action="/work"><label>Area<input name="area" value="${e(area)}" placeholder="${e(user.area || 'City, district or country')}"></label><label>Task type<select name="template"><option value="">All types</option>${Object.entries(templates).map(([key,value])=>`<option value="${key}" ${key===template?'selected':''}>${value.name}</option>`).join('')}</select></label>
+  <label>Reward asset<select name="asset"><option value="">Any asset</option>${rewardAssets.map(item=>`<option ${item===asset?'selected':''}>${item}</option>`).join('')}</select></label><label>Minimum reward (choose an asset)<input name="min" type="number" min="0" step="0.01" value="${e(url.searchParams.get('min'))}"></label><label>Maximum minutes<input name="minutes" type="number" min="5" max="180" value="${e(url.searchParams.get('minutes') || '180')}"></label><button>Filter</button></form>
   ${items.length ? `<div class="grid">${items.map(assignmentCard).join('')}</div>` : '<p class="empty">No available tasks match these filters.</p>'}`+
   panel('Your work',claims.length ? `<ul class="records">${claims.map(c=>`<li><a href="/${c.submission?'submission/'+c.submission:'claim/'+c.id}">${e(c.title)}</a>${tag(c.result || (c.status==='claimed'&&c.expires<=Date.now()?'Expired':c.status))}</li>`).join('')}</ul>` : '<p>No claims yet.</p>');
 }
 function assignmentForm() {
   return form('/assignments',select('template','Task template',Object.entries(templates).map(([key,value])=>[key,value.name]))+
-    input('title','Task title','maxlength="160" required')+input('area','Area or district','maxlength="80" required')+
+    input('title','Task title','maxlength="160" required')+input('area','Area, city and country','maxlength="80" required')+
     textarea('brief','Scope and review rubric. Include the location, item and what reviewers should check.',2000)+
-    `<div class="field-grid">${input('quantity','Slots','type="number" min="1" max="100" required')}${input('minutes','Minutes per task','type="number" min="5" max="180" required')}${input('review_hours','Review window (hours)','type="number" min="1" max="168" required')}${input('deadline','Deadline (Abuja time)','type="datetime-local" required')}${input('reward','Reward per accepted task','type="number" min="0.01" max="9999999.99" step="0.01" required')}${select('asset','Reward asset',['NGN','PI'])}${select('route','Direct payment route',['Bank transfer','Direct Pi transfer'])}</div>`+submit('Save draft'));
+    `<div class="field-grid">${input('quantity','Slots','type="number" min="1" max="100" required')}${input('minutes','Minutes per task','type="number" min="5" max="180" required')}${input('review_hours','Review window (hours)','type="number" min="1" max="168" required')}${input('deadline_utc','Deadline (UTC)','type="datetime-local" required')}${input('reward','Reward per accepted task','type="number" min="0.01" max="9999999.99" step="0.01" required')}${select('asset','Reward asset',rewardAssets)}${select('route','Direct payment route',['Bank transfer','Direct Pi transfer'])}</div>`+select('price_currency','Currency shown on the shelf label (price checks only)',priceCurrencies,false)+submit('Save draft'));
 }
 function assignmentRows(rows) {
   return rows.length ? `<ul class="records">${rows.map(a=>`<li><a href="/assignment/${a.id}">${e(a.title)}</a>${tag(a.deadline<=Date.now() && a.status==='published'?'Expired':a.status)}</li>`).join('')}</ul>` : '<p>No assignments yet.</p>';
@@ -134,10 +133,10 @@ async function assignmentPage(d,user,id) {
   }
   return body;
 }
-function evidenceForm(template,action,previous) {
-  const spec = templates[template];
+function evidenceForm(assignment,action,previous) {
+  const spec = templates[assignment.template];
   return form(action,`<p>${spec.photo}</p>${terms}`+
-    (spec.options?select('answer',spec.prompt,spec.options):input('answer',spec.prompt,'inputmode="decimal" maxlength="100" required'))+
+    (spec.options?select('answer',spec.prompt,spec.options):input('answer',`Displayed price in ${e(assignment.price_currency)} (numbers only)`,'inputmode="decimal" maxlength="100" required'))+
     textarea('notes','Additional observations (optional)',600,false)+
     '<label>Evidence photo<input name="photo" type="file" accept="image/jpeg,image/png" capture="environment" required></label><small>JPEG or PNG, up to 5 MB. Scout removes embedded metadata from uploads.</small><img id="preview" class="evidence" alt="Your photo preview" hidden><label class="check"><input type="checkbox" name="privacy" value="yes" required> I checked the observation and photo for private information.</label>'+
     submit(previous?'Send revised evidence':'Submit evidence'),true);
@@ -146,9 +145,9 @@ async function claimPage(d,user,id) {
   const c = await d.ownedClaim(user,id);
   const a = await d.assignment(c.assignment);
   const s = await d.one('SELECT id FROM submissions WHERE claim=?',id);
-  return heading(e(a.title),`${e(a.area)} · ${reward(a.reward,a.asset)}`)+panel('Instructions',`<p class="preserve">${e(a.brief)}</p><p>Reservation ends ${date(c.expires)} (Abuja time).</p>`)+
+  return heading(e(a.title),`${e(a.area)} · ${reward(a.reward,a.asset)}`)+panel('Instructions',`<p class="preserve">${e(a.brief)}</p><p>Reservation ends ${date(c.expires)}.</p>`)+
     (s ? button('/submission/'+s.id,'View submission') : c.status==='claimed' && c.expires>Date.now() ?
-      panel('Record your observation',evidenceForm(a.template,'/claim/'+id+'/submit'))+form('/claim/'+id+'/release',submit('Release reservation')) :
+      panel('Record your observation',evidenceForm(a,'/claim/'+id+'/submit'))+form('/claim/'+id+'/release',submit('Release reservation')) :
       '<p class="empty">This reservation is no longer active.</p>');
 }
 function paymentLabel(s) {
@@ -160,7 +159,7 @@ async function submissionPage(d,user,id,piVerification) {
   const observer = s.contributor === user.id;
   const owner = s.buyer === user.id;
   const base = '/submission/'+id+'/';
-  const asset = await d.one('SELECT hash,fingerprint,(photo IS NOT NULL OR object_key IS NOT NULL) AND purged_at IS NULL AS retained FROM evidence WHERE submission=? AND version=?',id,s.version);
+  const asset = await d.one('SELECT hash,fingerprint,object_key IS NOT NULL AS archived,(photo IS NOT NULL OR object_key IS NOT NULL) AND purged_at IS NULL AS retained FROM evidence WHERE submission=? AND version=?',id,s.version);
   const duplicate = asset && await d.one('SELECT 1 FROM evidence WHERE hash=? AND submission<>? LIMIT 1',asset.hash,id);
   const nearMatch = operator && !duplicate && asset?.fingerprint &&
     (await d.all('SELECT fingerprint FROM evidence WHERE submission<>? AND fingerprint IS NOT NULL ORDER BY created DESC LIMIT 500',id))
@@ -168,15 +167,16 @@ async function submissionPage(d,user,id,piVerification) {
   const history = operator ? await d.all('SELECT version,(photo IS NOT NULL OR object_key IS NOT NULL) AND purged_at IS NULL AS retained FROM evidence WHERE submission=? AND version<? ORDER BY version DESC',id,s.version) : [];
   let body = heading(e(s.title),`Submission ${e(s.id)}`)+
     `<div class="split">${panel('Observation',`<div class="row">${tag(s.dispute?'Appeal open':s.status)}<time>${date(s.created)}</time></div>
-    <p><strong>${e(s.answer)}${s.template==='price'?' NGN':''}</strong></p>${s.notes?`<p class="preserve">${e(s.notes)}</p>`:''}
+    <p><strong>${e(s.answer)}${s.price_currency?' '+e(s.price_currency):''}</strong></p>${s.notes?`<p class="preserve">${e(s.notes)}</p>`:''}
     ${s.reason?`<p>${e(s.reason)}</p>`:''}${s.appeal && (operator || observer)?`<p>Appeal: ${e(s.appeal)}</p>`:''}
     ${operator?`<p>Contributor ID: ${e(hash(s.contributor).slice(0,12))}</p><p class="preserve">${e(s.brief)}</p>`:''}
     ${s.status==='submitted'?'<p>A reviewer will check this submission against the task brief.</p>':''}`)}
     ${panel('Supporting photo',`${asset?.retained?`<img class="evidence" src="/evidence/${id}/${s.version}" alt="Submitted evidence for ${e(s.title)}">`:'<p>This photo is no longer available.</p>'}
+    ${operator && asset?.retained ? `<p>Evidence storage: ${asset.archived?'Private archive':'Database staging'}</p>`:''}
     ${duplicate&&operator?'<p class="notice">A matching photo was found in another submission. Compare the evidence before deciding.</p>':nearMatch?'<p class="notice">Another recent photo has a similar visual fingerprint. Compare the evidence before deciding.</p>':''}
     ${history.filter(h=>h.retained).map(h=>`<p><a href="/evidence/${id}/${h.version}">Open earlier evidence, version ${h.version}</a></p>`).join('')}`)}</div>`;
   if (operator && s.status==='submitted') body += panel('Record a decision',form(base+'review',select('decision','Decision',[['accepted','Accept'],['rejected','Reject'],['clarification','Request clarification']])+select('reason','Reason code',reviewReasons)+textarea('notes','Notes for the contributor (required for clarification)',600,false)+submit('Save decision')));
-  if (observer && s.status==='clarification') body += panel('Provide clarification',evidenceForm(s.template,base+'revise',true));
+  if (observer && s.status==='clarification') body += panel('Provide clarification',evidenceForm(s,base+'revise',true));
   if (observer && s.status==='rejected' && !await d.one('SELECT 1 FROM disputes WHERE submission=?',id)) body += panel('Appeal the decision',form(base+'appeal',textarea('reason','What should an independent reviewer reconsider?',600)+submit('Submit appeal')));
   if (operator && s.dispute && s.reviewer!==user.id) body += panel('Resolve appeal',form(base+'resolve',select('decision','Resolution',[['uphold','Uphold the decision'],['reopen','Send back for review']])+textarea('reason','Reason for resolution',600)+submit('Record resolution')));
   if (s.status==='accepted') {
@@ -226,14 +226,14 @@ async function earnings(d,user) {
     panel('Submission history',rows.length?`<ul class="records">${rows.map(s=>`<li><a href="/submission/${s.id}">${e(s.title)}</a><span>${s.dispute?'Disputed':s.status==='accepted'?paymentLabel(s):e(statusLabels[s.status])} · ${reward(s.reward,s.asset)}</span></li>`).join('')}</ul>`:'<p>No submissions yet.</p>');
 }
 export async function csv(d,id) {
-  const rows = await d.all(`SELECT a.title,a.area,a.template,s.answer,s.created,a.reward,a.asset
+  const rows = await d.all(`SELECT a.title,a.area,a.template,s.answer,s.created,a.reward,a.asset,a.price_currency
     FROM submissions s JOIN claims c ON c.id=s.claim JOIN assignments a ON a.id=c.assignment
     WHERE a.id=? AND s.status='accepted' ORDER BY s.created`,id);
   const cell = value => {
     const text = String(value ?? '');
     return '"'+(/^[\s\uFEFF]*[=+@-]|^[\t\r\n]/.test(text)?"'":"")+text.replaceAll('"','""')+'"';
   };
-  return ['task,area,template,answer,submitted_utc,reward,asset',...rows.map(r=>[r.title,r.area,r.template,r.answer,new Date(r.created).toISOString(),(r.reward/100).toFixed(2),r.asset].map(cell).join(','))].join('\r\n')+'\r\n';
+  return ['task,area,template,answer,submitted_utc,reward,asset,price_currency',...rows.map(r=>[r.title,r.area,r.template,r.answer,new Date(r.created).toISOString(),(r.reward/100).toFixed(2),r.asset,r.price_currency].map(cell).join(','))].join('\r\n')+'\r\n';
 }
 export async function render(d,user,url,demo,piVerification=false) {
   const path = url.pathname;

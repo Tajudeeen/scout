@@ -72,10 +72,11 @@ test('Abuja pilot workflow, isolation, review, settlement and persistence',async
   assert.doesNotMatch(await (await get('/work',buyer)).text(),/Test safety report/);
 
   for (const user of [a,b]) await moved('/onboarding',{area:'Wuse',safety:'yes'},user);
-  async function publish(title) {
-    const draft=await moved('/assignments',{title,area:'Wuse',template:'price',brief:'Photograph only the displayed shelf label.',
-      reward:'2500',asset:'NGN',route:'Bank transfer',quantity:'1',minutes:'20',review_hours:'24',
-      deadline:new Date(Date.now()+86_400_000).toISOString().slice(0,16)},buyer);
+  async function publish(title,international=false) {
+    const draft=await moved('/assignments',{title,area:international?'Accra, Ghana':'Wuse',template:'price',brief:'Photograph only the displayed shelf label.',
+      reward:'2500',asset:international?'USD':'NGN',route:'Bank transfer',quantity:'1',minutes:'20',review_hours:'24',
+      ...(international ? {deadline_utc:new Date(Date.now()+86_400_000).toISOString().slice(0,16),price_currency:'GHS'} :
+        {deadline:new Date(Date.now()+86_400_000).toISOString().slice(0,16)})},buyer);
     assert.doesNotMatch(await (await get('/work',a)).text(),new RegExp(title));
     assert.equal((await get(draft,a)).status,404);
     assert.equal((await post(draft+'/publish',{note:'Bypass'},buyer)).status,403);
@@ -134,8 +135,10 @@ test('Abuja pilot workflow, isolation, review, settlement and persistence',async
   assert.equal((await get(report,a)).status,403);
   assert.match(await (await get(report,buyer)).text(),/"1800"/);
 
-  const other=await publish('Follow-up batch');
+  const other=await publish('Follow-up batch',true);
+  assert.match(await (await get('/work?area=accra&asset=USD',winner)).text(),/Follow-up batch/);
   const secondClaim=await moved(other+'/claim',{},winner);
+  assert.match(await (await get(secondClaim,winner)).text(),/Displayed price in GHS/);
   const secondRecord=await moved(secondClaim+'/submit',evidence(),winner);
   assert.match(await (await get(secondRecord,reviewer)).text(),/matching photo/);
   await moved(secondRecord+'/review',{decision:'accepted',reason:'Rubric met'},reviewer);
@@ -150,4 +153,66 @@ test('Abuja pilot workflow, isolation, review, settlement and persistence',async
   } finally { db.close(); }
   await moved('/logout',{},winner);
   assert.equal((await get(record,winner)).status,401);
+});
+
+test('Pi Sandbox verifies identities before issuing scoped sessions',async t => {
+  const cwd = await mkdtemp(join(tmpdir(),'scout-pi-'));
+  const port = await localPort();
+  const local = `http://127.0.0.1:${port}`;
+  const origin = 'https://scout-sandbox.example';
+  const program = fileURLToPath(new URL('../server.js',import.meta.url));
+  const mock = new URL('data:text/javascript,'+encodeURIComponent(`
+    const original = globalThis.fetch;
+    globalThis.fetch = async (url,options) => {
+      if (url!=='https://api.minepi.com/v2/me') return original(url,options);
+      switch (options.headers.Authorization) {
+        case 'Bearer verified-buyer': return Response.json({uid:'fixture-buyer',username:'Sandbox buyer'});
+        case 'Bearer verified-other': return Response.json({uid:'fixture-other',username:'Sandbox reviewer'});
+        case 'Bearer malformed': return new Response('not-json');
+        case 'Bearer no-identity': return Response.json(null);
+        default: return new Response(null,{status:401});
+      }
+    };
+  `));
+  const env = {...process.env,SCOUT_MODE:'',SCOUT_PI_SANDBOX:'1',SCOUT_PI_VERIFY_MAINNET:'0',
+    SCOUT_EVIDENCE_AUTO_ARCHIVE:'0',SCOUT_ORIGIN:origin,SCOUT_DB:join(cwd,'sandbox.sqlite'),
+    SCOUT_PI_SANDBOX_ROLES:'{"fixture-buyer":"buyer"}',BIND_HOST:'127.0.0.1',PORT:String(port)};
+  delete env.DATABASE_URL;
+  const server = spawn(process.execPath,['--import',mock.href,program],{cwd,env,stdio:'ignore'});
+  t.after(async () => {
+    if (server.exitCode===null && server.signalCode===null) {
+      const done = once(server,'exit');
+      server.kill();
+      await done;
+    }
+    await rm(cwd,{recursive:true,force:true});
+  });
+  for (let i=0; i<80; i++) {
+    assert.equal(server.exitCode,null);
+    try { if ((await fetch(local+'/readyz')).ok) break; } catch {}
+    await delay(50);
+  }
+  const post = (path,fields,cookie='',site=origin) => fetch(local+path,{method:'POST',redirect:'manual',
+    headers:{Origin:site,Cookie:cookie},body:new URLSearchParams(fields)});
+  const verify = (token,site=origin) => post('/api/auth/pi/verify',{token,uid:'fixture-buyer',role:'admin'},'',site);
+  assert.equal((await verify('verified-buyer','https://wrong.example')).status,403);
+  for (const [token,status] of [['rejected',401],['malformed',503],['no-identity',401]]) {
+    const response = await verify(token);
+    assert.equal(response.status,status);
+    assert.equal(response.headers.get('set-cookie'),null);
+  }
+  const signIn = await verify('verified-buyer');
+  assert.equal(signIn.status,303);
+  assert.equal(signIn.headers.get('location'),'/work');
+  assert.match(signIn.headers.get('set-cookie'),/HttpOnly; SameSite=None; Secure; Partitioned/);
+  const cookie = signIn.headers.get('set-cookie').split(';')[0];
+  const get = (path,session='') => fetch(local+path,{headers:{Cookie:session}});
+  assert.match(await (await get('/work',cookie)).text(),/Buyer workspace/);
+  const other = (await verify('verified-other')).headers.get('set-cookie').split(';')[0];
+  const otherPage = await (await get('/work',other)).text();
+  assert.match(otherPage,/Find tasks/);
+  assert.doesNotMatch(otherPage,/Buyer workspace/);
+  const logout = await post('/logout',{},cookie);
+  assert.match(logout.headers.get('set-cookie'),/Partitioned; Max-Age=0/);
+  assert.doesNotMatch(await (await get('/work',cookie)).text(),/Buyer workspace/);
 });
