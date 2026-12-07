@@ -81,3 +81,9 @@ For a hosted test deployment, configure `SCOUT_ORIGIN` with its HTTPS origin, `D
 For a local Pi Sandbox session, leave `SCOUT_MODE` unset and use `SCOUT_PI_SANDBOX=1` with `SCOUT_ORIGIN=http://localhost:3000` and a separate `SCOUT_DB` path. Register that same development URL in the [Pi Developer Portal](https://develop.pinet.com). Test with sandbox accounts and sample data.
 
 For a hosted domain, set `SCOUT_PI_VALIDATION_KEY` to the public token supplied by the Pi Developer Portal. Scout serves it at `/validation-key.txt`. Check that the public URL returns that exact token before triggering verification. See [Pi’s production app access instructions](https://developers.minepi.com/docs/build-first-app/Production).
+
+### Render free Sandbox
+
+[Deploy the Scout Blueprint](https://render.com/deploy?repo=https://github.com/Tajudeeen/scout) and review the two Free resources before applying it. It creates an isolated Docker web service and a private Render PostgreSQL database in Frankfurt. Scout uses Render's assigned HTTPS URL as its origin in Sandbox mode. Deploy updates manually and let the web service sleep between tests to conserve shared workspace hours.
+
+Use sample data. Render's free PostgreSQL database expires 30 days after creation. Configure the Pi Sandbox in the Developer Portal using the assigned HTTPS URL. If the portal requests domain verification, set `SCOUT_PI_VALIDATION_KEY` in the web service and redeploy. Configure a separate private bucket only when ready to exercise evidence archiving.
