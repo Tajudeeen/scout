@@ -2,12 +2,12 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readFileSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { spawn } from 'node:child_process';
-import { openDatabase } from './db.js';
+import { postgresStore, sqliteStore } from './persistence.js';
 import { makeDomain, check, InputError, field, hash, day, roles } from './domain.js';
 import { render, errorPage, csv } from './views.js';
+import { piAccount, piVerifier } from './settlement.js';
+import { archiveEvidence, maxPhoto, normalizeImage, objectStore, purgeEvidence } from './evidence.js';
 
-const maxPhoto = 5 * 1024 * 1024;
 const maxBody = maxPhoto + 64 * 1024;
 const cookieName = 'scout_session';
 const ipBuckets = new Map();
@@ -19,42 +19,42 @@ if (!demo && !origin.startsWith('https://')) throw new Error('Set SCOUT_ORIGIN t
 if (demo && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin)) throw new Error('Demo mode is local only.');
 if (demo && process.env.SCOUT_DB) throw new Error('Demo mode uses its own database. Omit SCOUT_DB.');
 const path = demo ? './data/demo.sqlite' : process.env.SCOUT_DB || './data/scout.sqlite';
-mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+const databaseUrl = !demo && process.env.DATABASE_URL;
+if (databaseUrl && process.env.SCOUT_DB) throw new Error('Choose DATABASE_URL or SCOUT_DB.');
 process.umask(0o077);
-const db = openDatabase(path);
-const d = makeDomain(db);
+if (!databaseUrl) mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+const piVerification = !demo && process.env.SCOUT_PI_VERIFY_MAINNET==='1';
+if (piVerification && process.env.SCOUT_PI_SANDBOX==='1') throw new Error('Disable Pi Mainnet verification in Sandbox.');
+const storage = demo ? null : objectStore();
+const db = databaseUrl ? await postgresStore(databaseUrl) : sqliteStore(path);
+const d = makeDomain(db,Date.now,piVerification ? {piAccount,verify:piVerifier()} : null);
 const getUser = id => d.one('SELECT * FROM users WHERE id=?',id);
 
 if (process.argv[2]) {
   if (demo) throw new Error('Account administration requires the live database.');
   const [command,id,targetRole] = process.argv.slice(2);
   if (command === 'users' && !id) {
-    console.table(d.all('SELECT id,name,role FROM users ORDER BY name'));
-  } else if (command === 'role' && roles.includes(targetRole) && getUser(id)) {
-    d.transaction(() => {
-      d.run('UPDATE users SET role=? WHERE id=?',targetRole,id);
-      d.run('DELETE FROM sessions WHERE user_id=?',id);
-      d.audit({id:'operator'},'account.role',id,targetRole);
+    console.table(await d.all('SELECT id,name,role FROM users ORDER BY name'));
+  } else if (command === 'role' && roles.includes(targetRole) && await getUser(id)) {
+    await d.transaction(async () => {
+      await d.run('UPDATE users SET role=? WHERE id=?',targetRole,id);
+      await d.run('DELETE FROM sessions WHERE user_id=?',id);
+      await d.audit({id:'operator'},'account.role',id,targetRole);
     });
     console.log('Role updated. Existing sessions revoked.');
   } else if (command === 'purge' && !id) {
     const days = Number(process.env.SCOUT_RETENTION_DAYS || 30);
     if (!Number.isSafeInteger(days) || days < 7) throw new Error('Retention days must be an integer of at least 7.');
     const cutoff = Date.now()-days*day;
-    const result = d.transaction(() => {
-      const result = d.run(`UPDATE evidence SET photo=NULL WHERE photo IS NOT NULL AND created<?
-        AND submission IN (SELECT s.id FROM submissions s LEFT JOIN disputes d
-        ON d.submission=s.id AND d.resolution IS NULL
-        WHERE s.status IN ('accepted','rejected') AND d.id IS NULL)`,cutoff);
-      d.audit({id:'operator'},'evidence.retention','evidence',String(result.changes));
-      return result;
-    });
-    db.exec('PRAGMA wal_checkpoint(TRUNCATE); VACUUM;');
-    console.log(`Cleared ${result.changes} evidence photos.`);
+    const removed = await purgeEvidence(db,storage,cutoff);
+    await d.audit({id:'operator'},'evidence.retention','evidence',String(removed));
+    console.log(`Cleared ${removed} evidence photos.`);
+  } else if (command === 'archive' && !id) {
+    console.log(`Archived ${await archiveEvidence(db,storage)} evidence photos.`);
   } else {
-    throw new Error('Use users, role <id> <role>, or purge.');
+    throw new Error('Use users, role <id> <role>, archive, or purge.');
   }
-  db.close();
+  await db.close();
   process.exit(0);
 }
 
@@ -76,45 +76,15 @@ async function readBody(req, url) {
   }
 }
 
-async function normalizeImage(form) {
-  check(form.get('privacy') === 'yes','Confirm that you checked the observation and photo for private information.');
-  const file = form.get('photo');
-  check(file instanceof File && file.size > 0 && file.size <= maxPhoto,'Upload a JPEG or PNG up to 5 MB.');
-  const raw = Buffer.from(await file.arrayBuffer());
-  const jpeg = raw[0] === 255 && raw[1] === 216 && raw[2] === 255;
-  const png = raw.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]));
-  check(jpeg || png,'Upload a JPEG or PNG photo.');
-  return new Promise((resolve,reject) => {
-    const child = spawn('magick',['-limit','memory','128MiB','-limit','map','128MiB','-limit','disk','0',
-      '-limit','area','20MP','-limit','width','6500','-limit','height','6500','-limit','thread','1',
-      (jpeg ? 'jpeg:' : 'png:')+'-[0]','-auto-orient','-strip','-resize','1440x1440>','-background','white',
-      '-alpha','remove','-quality','82','jpeg:-'],{stdio:['pipe','pipe','ignore'],timeout:7000});
-    const chunks = [];
-    let size = 0;
-    child.stdin.on('error',() => {});
-    child.stdout.on('data',chunk => {
-      size += chunk.length;
-      if (size > maxPhoto) child.kill('SIGKILL');
-      else chunks.push(chunk);
-    });
-    child.on('error',() => reject(new InputError('Image processing is unavailable. Try again later.',503)));
-    child.on('close',code => {
-      if (code !== 0 || !size || size > maxPhoto) reject(new InputError('This image could not be processed. Try another photo.'));
-      else resolve({mime:'image/jpeg',bytes:Buffer.concat(chunks)});
-    });
-    child.stdin.end(raw);
-  });
-}
-
 function sessionId(req) {
   const match = (req.headers.cookie || '').match(/(?:^|;\s*)scout_session=([a-f0-9]{64})(?:;|$)/);
   return match ? hash(match[1]) : '';
 }
-function sendSession(res,user,old) {
+async function sendSession(res,user,old) {
   const token = randomBytes(32).toString('hex');
-  d.transaction(() => {
-    d.run('DELETE FROM sessions WHERE expires<=? OR token=?',Date.now(),old);
-    d.run('INSERT INTO sessions VALUES(?,?,?)',hash(token),user.id,Date.now()+day);
+  await d.transaction(async () => {
+    await d.run('DELETE FROM sessions WHERE expires<=? OR token=?',Date.now(),old);
+    await d.run('INSERT INTO sessions VALUES(?,?,?)',hash(token),user.id,Date.now()+day);
   });
   res.setHeader('Set-Cookie',`${cookieName}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400${demo ? '' : '; Secure'}`);
 }
@@ -140,7 +110,7 @@ async function post(req,res,user,url) {
     throttle(req,'pilot',5);
     const email = field(form,'email',254);
     check(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email),'Enter a valid work email.');
-    d.run('INSERT INTO leads VALUES(?,?,?,?,?)',randomUUID(),field(form,'organization'),email,field(form,'scope',1600),Date.now());
+    await d.run('INSERT INTO leads VALUES(?,?,?,?,?)',randomUUID(),field(form,'organization'),email,field(form,'scope',1600),Date.now());
     return redirect(res,'/business?sent=1');
   }
   if (pathname === '/api/auth/pi/verify') {
@@ -156,9 +126,9 @@ async function post(req,res,user,url) {
     check(typeof pi.uid === 'string' && pi.uid.length > 0 && pi.uid.length <= 180,'Pi returned an invalid identity.',401);
     const id = 'pi:'+pi.uid;
     const name = typeof pi.username === 'string' ? pi.username.slice(0,100) : 'Contributor';
-    d.run(`INSERT INTO users(id,name,role) VALUES(?,?,'contributor')
+    await d.run(`INSERT INTO users(id,name,role) VALUES(?,?,'contributor')
       ON CONFLICT(id) DO UPDATE SET name=excluded.name`,id,name || 'Contributor');
-    sendSession(res,getUser(id),sessionId(req));
+    await sendSession(res,await getUser(id),sessionId(req));
     return redirect(res,'/work');
   }
   if (pathname === '/demo') {
@@ -167,62 +137,63 @@ async function post(req,res,user,url) {
     const accounts = {contributor:'contributor',alternate:'contributor',buyer:'buyer',reviewer:'reviewer',admin:'admin'};
     check(Object.hasOwn(accounts,account),'Choose a demo account.');
     const id = 'demo:'+account;
-    d.run('INSERT OR IGNORE INTO users(id,name,role) VALUES(?,?,?)',id,'Demo '+account,accounts[account]);
-    sendSession(res,getUser(id),sessionId(req));
+    await d.run('INSERT INTO users(id,name,role) VALUES(?,?,?) ON CONFLICT(id) DO NOTHING',id,'Demo '+account,accounts[account]);
+    await sendSession(res,await getUser(id),sessionId(req));
     return redirect(res,'/work');
   }
   check(user,'Sign in to continue.',401);
   if (pathname === '/logout') {
-    d.run('DELETE FROM sessions WHERE token=?',sessionId(req));
+    await d.run('DELETE FROM sessions WHERE token=?',sessionId(req));
     res.setHeader('Set-Cookie',`${cookieName}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${demo ? '' : '; Secure'}`);
     return redirect(res,'/');
   }
   if (pathname === '/safety/report') {
     throttle(req,'safety',5);
     const id = randomUUID();
-    d.transaction(() => {
-      d.run('INSERT INTO safety_reports VALUES(?,?,?,?)',id,user.id,field(form,'report',1200),Date.now());
-      d.audit(user,'safety.reported',id);
+    await d.transaction(async () => {
+      await d.run('INSERT INTO safety_reports VALUES(?,?,?,?)',id,user.id,field(form,'report',1200),Date.now());
+      await d.audit(user,'safety.reported',id);
     });
     return redirect(res,'/safety?sent=1');
   }
   if (pathname === '/onboarding') {
     d.role(user,'contributor');
     check(form.get('safety') === 'yes','Confirm the safety and evidence guidelines.');
-    d.transaction(() => {
-      d.run('UPDATE users SET area=?,onboarded=1 WHERE id=?',field(form,'area',80),user.id);
-      d.audit(user,'safety.acknowledged',user.id);
+    await d.transaction(async () => {
+      await d.run('UPDATE users SET area=?,onboarded=1 WHERE id=?',field(form,'area',80),user.id);
+      await d.audit(user,'safety.acknowledged',user.id);
     });
     return redirect(res,'/work');
   }
   if (pathname === '/assignments') {
-    const id = d.draft(user,form);
+    const id = await d.draft(user,form);
     return redirect(res,`/assignment/${id}`);
   }
   const action = pathname.match(/^\/(assignment|claim|submission)\/([\da-f-]{36})\/([a-z-]+)$/);
   check(action,'Page not found.',404);
   const [,entity,id,verb] = action;
   if (entity === 'assignment') {
-    if (verb === 'claim') return redirect(res,'/claim/'+d.claim(user,id));
-    if (verb === 'request') d.requestPublication(user,id,form);
-    else d.publish(user,id,verb,form);
+    if (verb === 'claim') return redirect(res,'/claim/'+await d.claim(user,id));
+    if (verb === 'request') await d.requestPublication(user,id,form);
+    else await d.publish(user,id,verb,form);
     return redirect(res,'/assignment/'+id);
   }
   if (entity === 'claim') {
-    if (verb === 'release') { d.release(user,id); return redirect(res,'/work'); }
+    if (verb === 'release') { await d.release(user,id); return redirect(res,'/work'); }
     check(verb === 'submit','Page not found.',404);
-    d.ownedClaim(user,id);
+    await d.ownedClaim(user,id);
     throttle(req,'image',8);
-    return redirect(res,'/submission/'+d.submit(user,id,form,await normalizeImage(form)));
+    return redirect(res,'/submission/'+await d.submit(user,id,form,await normalizeImage(form)));
   }
   if (verb === 'revise') {
-    check(d.submission(id).contributor === user.id,'Submission is restricted.',403);
+    check((await d.submission(id)).contributor === user.id,'Submission is restricted.',403);
     throttle(req,'image',8);
-    d.submit(user,id,form,await normalizeImage(form),true);
+    await d.submit(user,id,form,await normalizeImage(form),true);
   } else {
-    const actions = {review:d.review,appeal:d.appeal,resolve:d.resolve,reference:d.reference,verify:d.verify};
+    const actions = {review:d.review,appeal:d.appeal,resolve:d.resolve,reference:d.reference,verify:d.verify,'bind-pi':d.bindPi,'verify-pi':d.verifyPi};
     check(Object.hasOwn(actions,verb),'Page not found.',404);
-    actions[verb](user,id,form);
+    if (verb==='verify-pi') throttle(req,'verify-pi',10);
+    await actions[verb](user,id,form);
   }
   return redirect(res,'/submission/'+id);
 }
@@ -244,27 +215,30 @@ const server = createServer(async (req,res) => {
     if (url.pathname === '/scout.css') return reply(res,200,'text/css; charset=utf-8',stylesheet);
     if (url.pathname === '/scout.js') return reply(res,200,'text/javascript; charset=utf-8',client);
     if (url.pathname === '/healthz') return reply(res,200,'application/json','{"ok":true}');
-    user = d.one('SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires>?',sessionId(req),Date.now());
+    user = await d.one('SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires>?',sessionId(req),Date.now());
     if (req.method === 'POST') return await post(req,res,user,url);
     check(req.method === 'GET','Method not allowed.',405);
     const evidence = url.pathname.match(/^\/evidence\/([\da-f-]{36})\/(\d+)$/);
     if (evidence) {
-      const s = d.evidenceAccess(user,evidence[1]);
+      const s = await d.evidenceAccess(user,evidence[1]);
       const version = Number(evidence[2]);
       check(user.id !== s.buyer || version === s.version,'Evidence is restricted.',403);
-      const image = d.one('SELECT mime,photo FROM evidence WHERE submission=? AND version=?',s.id,version);
-      check(image?.photo,'Photo unavailable.',404);
-      return reply(res,200,image.mime,image.photo);
+      const image = await d.one('SELECT mime,photo,object_key,hash FROM evidence WHERE submission=? AND version=? AND purged_at IS NULL',s.id,version);
+      check(image?.photo || image?.object_key,'Photo unavailable.',404);
+      check(image.photo || storage,'The stored photo is temporarily unavailable.',503);
+      const bytes = image.photo || await storage.get(image.object_key);
+      check(hash(bytes)===image.hash,'The stored photo is temporarily unavailable.',503);
+      return reply(res,200,image.mime,bytes);
     }
     const report = url.pathname.match(/^\/report\/([\da-f-]{36})\.csv$/);
     if (report) {
       d.role(user,'buyer','admin');
-      const a = d.assignment(report[1]);
+      const a = await d.assignment(report[1]);
       check(user.role === 'admin' || user.id === a.buyer,'This report is restricted.',403);
       res.setHeader('Content-Disposition','attachment; filename="scout-results.csv"');
-      return reply(res,200,'text/csv; charset=utf-8',csv(d,a.id));
+      return reply(res,200,'text/csv; charset=utf-8',await csv(d,a.id));
     }
-    return reply(res,200,'text/html; charset=utf-8',render(d,user,url,demo));
+    return reply(res,200,'text/html; charset=utf-8',await render(d,user,url,demo,piVerification));
   } catch(error) {
     if (!(error instanceof InputError)) console.error({event:'request_error',type:error.name,code:error.code});
     const status = error instanceof InputError ? error.status : 500;

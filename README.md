@@ -4,9 +4,10 @@ Scout coordinates retail price, stock and public storefront checks in Abuja. Buy
 
 ## Run locally
 
-Install Node.js 24+ and ImageMagick 7 with the `magick` command on PATH. The app uses Node's built-in HTTP and SQLite modules.
+Install Node.js 24+ and ImageMagick 7 with the `magick` command on PATH. The demo uses local SQLite. Install dependencies before starting.
 
 ```sh
+npm ci
 cp .env.example .env
 npm start
 ```
@@ -17,13 +18,13 @@ Open [http://127.0.0.1:3000](http://127.0.0.1:3000). Demo mode binds to loopback
 npm test
 ```
 
-The automated HTTP test covers buyer-to-contributor workflow, a last-slot race, protected evidence, invalid uploads, clarification, independent appeal resolution, duplicate evidence, settlement authorization and duplicate references, CSV, persistence, audit and session revocation.
+The tests cover the contributor workflow, a last-slot race, private evidence and storage retries, review and appeals, duplicate evidence and payment references, Pi provider mismatch and outage handling, CSV, and persistence. Set `SCOUT_TEST_POSTGRES` to a disposable empty PostgreSQL database to exercise the real driver and concurrent claim handling. Without it, the PostgreSQL tests use an embedded engine.
 
 ## Pilot workflow
 
 1. A buyer submits a pilot request. An operator checks the organization and agrees on the location, acceptance rubric, direct payment route and budget.
 2. The buyer drafts a batch using one of three templates and records the agreed commitment. An admin verifies the commitment and safe scope before publication. The slot count caps submissions, so rejected results may require a follow-up batch.
-3. Contributors acknowledge the safety rules, browse work by area and terms, and reserve one slot for up to two hours. The server stores timestamped, versioned observations and re-encoded photos. A matching normalized photo is a review flag.
+3. Contributors acknowledge the safety rules, browse work by area and terms, and reserve one slot for up to two hours. The server stores timestamped, versioned observations and re-encoded photos. An exact match or similar visual fingerprint is shown to reviewers as a flag.
 4. Reviewers accept, request clarification or reject with a reason. A second reviewer handles an appeal. The buyer can see accepted evidence and export accepted observations.
 5. Following an external payment, the buyer enters a provider reference. An administrator checks the provider's independent record for the actual recipient and amount before recording it as paid. A reference alone leaves the payment awaiting confirmation. Available routes in the pilot are NGN bank transfer and direct Pi transfer, subject to an actual agreed and tested route.
 
@@ -32,7 +33,7 @@ Scout keeps its own status records. It does not hold money, provide escrow, crea
 ## Configure a live pilot
 
 - Set `SCOUT_ORIGIN` to the full public HTTPS origin. Serve behind a TLS reverse proxy that forwards requests and preserves Origin, enforces size and rate limits, and has appropriate timeouts. Use `BIND_HOST` only where the proxy cannot reach the loopback interface.
-- Set `SCOUT_DB` to a local persistent volume owned by the app account. Run a single instance. Back up the SQLite database with a WAL-aware backup procedure and test restoration. Evidence is stored privately in the database and read through authorized endpoints. Run ImageMagick with a patched version and a restrictive policy on the host.
+- Set `DATABASE_URL` for PostgreSQL and use a TLS connection that verifies the database server. Scout applies versioned SQL migrations at startup. SQLite remains available for a single-host pilot. Back up whichever database you use and test restoration. Run ImageMagick with a patched version and a restrictive policy on the host.
 - Register Scout in the Pi Developer Portal and verify the domain. Set `SCOUT_PI_SANDBOX=1` for a registered Sandbox app. Scout loads the official Pi SDK, requests username scope and verifies the returned access token with `GET https://api.minepi.com/v2/me` before issuing a session.
 - A buyer, reviewer or admin signs in with Pi first. After independently checking their identity and role, grant access from the host using the same live configuration as the server:
 
@@ -42,12 +43,31 @@ node --env-file-if-exists=.env server.js role '<account-id>' buyer
 ```
 
   Available roles are `contributor`, `buyer`, `reviewer` and `admin`. Role changes revoke existing sessions. Keep distinct operator accounts available for review and appeals.
-- Schedule `node --env-file-if-exists=.env server.js purge` under the app account. By default it clears photos more than 30 days old from accepted or rejected records with no open appeal, leaving the checksums and review history. Align backups and the published retention policy with your actual policy.
+- Configure `SCOUT_S3_BUCKET` and `SCOUT_S3_REGION` with a private bucket and server-side credentials. Set `SCOUT_S3_ENDPOINT` for compatible providers when needed. Block public access and grant the app only the required object permissions for `scout/evidence/`. Keep the bucket behind Scout’s authorized download route.
+- Schedule `node --env-file-if-exists=.env server.js archive` frequently. Each run moves up to 25 durable database-staged photos into the bucket. Failed writes leave photos available for retry. Monitor staged photo count and archive failures.
+- Schedule `node --env-file-if-exists=.env server.js purge`. By default it clears photos more than 30 days old from accepted or rejected records with no open appeal, leaving the checksums and review history. Object deletion retries on later runs. Apply your retention policy to backups and any noncurrent object versions.
 - Verify real Pi Browser authentication on the registered domain, test a real low-value transfer through the pilot's chosen provider, and confirm a staff process for recipient verification, safety reports, outstanding reviews and payments before inviting participants. The repository contains no deployment secrets or registered app configuration.
 
-## Decisions and next engineering steps
+## Upgrade an existing SQLite pilot to PostgreSQL
 
-- **Funding and settlement.** FieldProof is the controlling brief where the documents differ. Scout uses a checked budget commitment before publishing and direct, manually reconciled settlement. Pi's [Advanced Payments](https://developers.minepi.com/docs/accept-payment/PaymentsAdvanced) page describes A2U as Testnet-only, while the [mainnet launch guide](https://developers.minepi.com/docs/build-first-app/Launch) mentions selected approved mainnet apps. Scout has no verified outgoing-wallet approval. Add a payout adapter only after approval and independent transaction verification tests.
-- **Persistence.** SQLite with immediate transactions keeps a single-host pilot operable and prevents two contributors taking the same last slot. Move to PostgreSQL, private object storage, formal migrations and durable background processing before multi-instance deployment. Move buyer access from per-account ownership to organization membership before onboarding buyer teams.
-- **Evidence and review.** The current pilot uses coarse areas, upload timestamps, normalized-image hashes and human review. It does not collect GPS or use perceptual matching. Add either only when pilot data shows it would help reviewers without creating unnecessary privacy costs. Review windows are communicated in the assignment; automated escalation and notifications are future work.
-- **Demand validation.** Start with one paying buyer and one small retail batch. A repeat order and completed direct settlement are the signals to expand. Software workflow tests do not establish demand or real payment success.
+Pause writes and take a WAL-aware backup of the existing database. Run the import from a copy of the backup because the import tool upgrades the copy’s schema before reading it. Target a new, empty PostgreSQL database and use the same private evidence bucket if archived object keys already exist.
+
+```sh
+node --env-file-if-exists=.env scripts/import-sqlite.js /path/to/scout-backup.sqlite
+```
+
+The importer preserves IDs, assignment history, submissions, settlement records, and audit history. Sessions are excluded so users sign in again. Check the imported row counts, evidence access, and a read-only workspace walkthrough before switching traffic. Keep the original SQLite backup for rollback.
+
+## Pi Mainnet settlement verification
+
+The integration reads Pi Mainnet records. Buyers continue to initiate transfers using their own wallets. Bank payments continue through manual reconciliation.
+
+Set `SCOUT_PI_VERIFY_MAINNET=1` only after running a live check with the intended wallet flow. A Scout admin confirms the payer and recipient wallets with both parties before the transfer. The buyer uses the exact Scout memo in a single native payment operation, then records the transaction hash. The verifier checks the final transaction, memo, time, sender, recipient, asset, and exact amount. A mismatch or unavailable provider leaves the payment pending. The app permanently reserves submitted references so a failed entry cannot be recycled on another submission.
+
+For details see [Pi’s official SDK network configuration](https://github.com/pi-apps/pi-nodejs/blob/main/.env.production) and [Pi Advanced Payments](https://developers.minepi.com/docs/accept-payment/PaymentsAdvanced). Scout does not use app-to-user payouts. Previously recorded unbound Pi references remain eligible for manual verification. If one is rejected, bind wallets before accepting a replacement once Mainnet verification is enabled.
+
+## Known operating limits
+
+- PostgreSQL serializes workflow mutations with a transaction-level advisory lock to keep claim and review races predictable across instances. Review throughput before changing to narrower locks. Use perimeter rate limiting for multi-instance deployment because the app’s in-memory limits are per instance.
+- Visual similarity uses a 64-bit gradient fingerprint against the latest 500 fingerprinted evidence records. It can miss crops and flag similar shelves. Reviewers decide whether a submission meets the rubric. Older records continue to support exact matches.
+- A paying Abuja batch and repeat demand still need to be demonstrated. Test the registered Pi Browser domain, the private bucket, and a live Mainnet transfer before enabling the corresponding services for real work.
