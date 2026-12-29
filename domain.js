@@ -7,10 +7,11 @@ export const templates = {
 };
 export const priceCurrencies = Intl.supportedValuesOf('currency')
   .filter(code => !code.startsWith('X') || ['XAF','XCD','XCG','XOF','XPF'].includes(code));
-export const rewardAssets = [...priceCurrencies.filter(currency =>
-  new Intl.NumberFormat('en',{style:'currency',currency}).resolvedOptions().maximumFractionDigits<=2),'PI'];
 export const reviewReasons = ['Evidence unreadable', 'Wrong location or item', 'Required detail missing', 'Evidence reused', 'Privacy concern', 'Rubric met'];
 export const roles = ['contributor', 'buyer', 'reviewer', 'admin'];
+function requirePi(row) {
+  check(row.asset==='PI' && row.route==='Direct Pi transfer','Legacy tasks are read-only. Create a Pi assignment.',409);
+}
 export class InputError extends Error {
   constructor(message, status = 400) { super(message); this.status = status; }
 }
@@ -45,7 +46,7 @@ export function makeDomain(db, clock = Date.now, settlement = null) {
     return row;
   }
   async function submission(id) {
-    const row = await one(`SELECT s.*, c.contributor, a.buyer, a.title, a.reward, a.asset, a.route, a.brief, a.template, a.price_currency,
+    const row = await one(`SELECT s.*, c.contributor, c.created AS claimed_at, a.area, a.buyer, a.title, a.reward, a.asset, a.route, a.brief, a.template, a.price_currency,
       p.status AS payment_status, p.reference, d.id AS dispute, d.reason AS appeal, b.network AS settlement_network
       FROM submissions s JOIN claims c ON c.id=s.claim JOIN assignments a ON a.id=c.assignment
       LEFT JOIN settlements p ON p.submission=s.id LEFT JOIN settlement_bindings b ON b.submission=s.id LEFT JOIN disputes d ON d.submission=s.id AND d.resolution IS NULL
@@ -55,8 +56,8 @@ export function makeDomain(db, clock = Date.now, settlement = null) {
   }
   async function evidenceAccess(user, id) {
     const row = await submission(id);
-    check(user && (row.contributor === user.id || ['reviewer','admin'].includes(user.role) ||
-      (row.buyer === user.id && row.status === 'accepted')), 'Evidence is restricted.', 403);
+    check(user && (row.contributor === user.id || (user.id !== row.buyer && ['reviewer','admin'].includes(user.role)) ||
+      (row.buyer === user.id && row.status === 'accepted' && row.payment_status === 'paid')), 'Evidence is restricted.', 403);
     return row;
   }
   async function draft(user, form) {
@@ -72,12 +73,11 @@ export function makeDomain(db, clock = Date.now, settlement = null) {
     check(Object.hasOwn(templates,template),'Choose a task template.');
     const currency = template==='price' ? (legacy ? 'NGN' : field(form,'price_currency',3)) : null;
     check(!currency || priceCurrencies.includes(currency),'Choose the currency shown on the price label.');
-    check(rewardAssets.includes(asset) && route===(asset==='PI'?'Direct Pi transfer':'Bank transfer'),'Choose a matching asset and payment route.');
+    check(asset==='PI' && route==='Direct Pi transfer','Scout rewards must be paid in Pi.');
     check(Number.isFinite(wallTime) && new Date(wallTime).toISOString().slice(0,16)===deadlineText &&
       deadline > clock() && deadline <= clock()+90*day,'Set a valid UTC deadline within the next 90 days.');
     const amount = field(form,'reward');
-    const decimals = asset==='PI' ? 2 : new Intl.NumberFormat('en',{style:'currency',currency:asset}).resolvedOptions().maximumFractionDigits;
-    check(/^\d{1,7}(\.\d{1,2})?$/.test(amount) && Number(amount)>0 && (amount.split('.')[1]?.length || 0)<=decimals,
+    check(/^\d{1,7}(\.\d{1,2})?$/.test(amount) && Number(amount)>0,
       'Enter a positive reward with the correct decimal precision for its currency.');
     return transaction(async () => {
       await run(`INSERT INTO assignments (id,buyer,template,title,area,brief,reward,asset,route,quantity,minutes,review_hours,deadline,price_currency)
@@ -93,6 +93,7 @@ export function makeDomain(db, clock = Date.now, settlement = null) {
     return transaction(async () => {
       const row = await assignment(id);
       check(row.buyer === user.id,'Assignment is restricted.',403);
+      requirePi(row);
       check(row.status === 'draft' && row.deadline > clock(),'This draft cannot be sent for approval.',409);
       await run("UPDATE assignments SET status='pending',commitment=? WHERE id=?",field(form,'commitment',500),id);
       await audit(user,'publication.requested',id);
@@ -105,6 +106,7 @@ export function makeDomain(db, clock = Date.now, settlement = null) {
       const row = await assignment(id);
       const from = { publish: ['pending','paused'], pause: ['published'], return: ['pending'] };
       check(Object.hasOwn(from,action) && from[action].includes(row.status),'This action does not match the assignment state.',409);
+      if (action === 'publish') requirePi(row);
       if (action === 'publish') check(row.commitment && row.deadline > clock(),'An active deadline and verified commitment are required.');
       const status = { publish:'published',pause:'paused',return:'draft' }[action];
       await run('UPDATE assignments SET status=? WHERE id=?',status,id);
@@ -119,7 +121,7 @@ export function makeDomain(db, clock = Date.now, settlement = null) {
     const pattern = '%'+area.replace(/[!%_]/g,character=>'!'+character)+'%';
     return all(`SELECT * FROM (SELECT a.*, (SELECT count(*) FROM claims c WHERE c.assignment=a.id AND
       (c.status='submitted' OR (c.status='claimed' AND c.expires>?))) AS used
-      FROM assignments a WHERE a.status='published' AND a.deadline>?
+      FROM assignments a WHERE a.status='published' AND a.asset='PI' AND a.route='Direct Pi transfer' AND a.deadline>?
         AND lower(a.area) LIKE lower(?) ESCAPE '!'
         AND (?='' OR a.template=?) AND (?='' OR a.asset=?)
         AND a.reward>=? AND a.minutes<=?) available WHERE used<quantity ORDER BY deadline LIMIT 100`,
@@ -130,6 +132,7 @@ export function makeDomain(db, clock = Date.now, settlement = null) {
     check(user.onboarded,'Complete the safety and coverage setup first.',403);
     return transaction(async () => {
       const a = await assignment(id);
+      requirePi(a);
       const now = clock();
       check(a.status === 'published' && a.deadline > now && await count(id) < a.quantity,'This assignment is unavailable.',409);
       check(!await one("SELECT 1 FROM claims WHERE contributor=? AND status='claimed' AND expires>?",user.id,now),'Finish or release your active claim first.',409);
@@ -162,6 +165,7 @@ export function makeDomain(db, clock = Date.now, settlement = null) {
       if (prior) check(prior.contributor === user.id && prior.status === 'clarification','Clarification is unavailable.',409);
       const c = await ownedClaim(user,prior ? prior.claim : id);
       const a = await assignment(c.assignment);
+      requirePi(a);
       if (!prior) check(c.status === 'claimed' && c.expires > clock(),'This claim expired or was already submitted.',409);
       const answer = field(form,'answer',100);
       const notes = field(form,'notes',600,true);
@@ -191,6 +195,13 @@ export function makeDomain(db, clock = Date.now, settlement = null) {
       const row = await submission(id);
       check(![row.buyer,row.contributor].includes(user.id),'A participant cannot review their own task.',403);
       check(row.status === 'submitted' && !row.dispute,'This submission is no longer awaiting review.',409);
+      if (decision === 'accepted') {
+        const reused = await one(`SELECT 1 FROM evidence current_photo
+          JOIN evidence other ON other.hash=current_photo.hash AND other.submission<>current_photo.submission
+          JOIN submissions previous ON previous.id=other.submission AND previous.version=other.version
+          WHERE current_photo.submission=? AND current_photo.version=? AND previous.status='accepted' LIMIT 1`,id,row.version);
+        check(!reused,'This photo already supports an accepted result. Request a fresh photo or reject the submission.',409);
+      }
       await run('UPDATE submissions SET status=?,reason=?,reviewer=? WHERE id=?',decision,[reason,notes].filter(Boolean).join(' — '),user.id,id);
       await audit(user,'review.'+decision,id,JSON.stringify({version:row.version,reason,notes}));
     });
@@ -225,6 +236,7 @@ export function makeDomain(db, clock = Date.now, settlement = null) {
     check(/^[A-Za-z0-9._:-]{6,120}$/.test(ref),'Enter a provider transaction reference.');
     return transaction(async () => {
       const row = await submission(id);
+      requirePi(row);
       check(row.buyer === user.id,'This settlement is restricted.',403);
       check(row.status === 'accepted','The submission must be accepted first.',409);
       if (row.settlement_network || (settlement && row.asset==='PI')) {
@@ -250,6 +262,7 @@ export function makeDomain(db, clock = Date.now, settlement = null) {
     if (decision === 'paid') check(form.get('confirmed') === 'yes','Confirm that you checked the provider record, amount and recipient.');
     return transaction(async () => {
       const row = await submission(id);
+      requirePi(row);
       check(row.buyer !== user.id && row.contributor !== user.id,'Reconciliation requires independent finance review.',403);
       check(decision !== 'paid' || !row.settlement_network,'Use the Pi Mainnet verifier for this bound payment.',409);
       check(row.payment_status === 'pending' && row.reference === reviewedReference,'This reference is no longer awaiting verification.',409);

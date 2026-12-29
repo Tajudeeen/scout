@@ -1,3 +1,7 @@
 .env
 data/
 node_modules/
+
+.codex/*
+!.codex/config.toml
+.pi-onboard.json

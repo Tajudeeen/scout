@@ -13,9 +13,9 @@ const cookieName = 'scout_session';
 const ipBuckets = new Map();
 const port = Number(process.env.PORT || 3000);
 const demo = process.env.SCOUT_MODE === 'demo';
-const piSandbox = !demo && process.env.SCOUT_PI_SANDBOX === '1';
+const staging = !demo && process.env.SCOUT_PI_SANDBOX === '1';
 const sandboxRoles = new Map();
-if (piSandbox && process.env.SCOUT_PI_SANDBOX_ROLES) {
+if (staging && process.env.SCOUT_PI_SANDBOX_ROLES) {
   const values = JSON.parse(process.env.SCOUT_PI_SANDBOX_ROLES);
   if (!values || Array.isArray(values) || typeof values !== 'object') throw new Error('Set SCOUT_PI_SANDBOX_ROLES to a JSON object.');
   for (const [uid,role] of Object.entries(values)) {
@@ -25,13 +25,14 @@ if (piSandbox && process.env.SCOUT_PI_SANDBOX_ROLES) {
 }
 const validationKey = demo ? '' : process.env.SCOUT_PI_VALIDATION_KEY?.trim();
 if (validationKey && !/^[!-~]{1,512}$/.test(validationKey)) throw new Error('Set the exact Pi domain validation key.');
-const configuredOrigin = process.env.SCOUT_ORIGIN || (piSandbox ? process.env.RENDER_EXTERNAL_URL : undefined);
+const configuredOrigin = process.env.SCOUT_ORIGIN || (staging ? process.env.RENDER_EXTERNAL_URL : undefined);
 if (!demo && !configuredOrigin) throw new Error('Set SCOUT_ORIGIN to the public HTTPS origin.');
 const origin = new URL(configuredOrigin || `http://127.0.0.1:${port}`).origin;
 const httpsOrigin = origin.startsWith('https://');
-const cookiePolicy = piSandbox && httpsOrigin ? 'SameSite=None; Secure; Partitioned' :
-  httpsOrigin ? 'SameSite=Lax; Secure' : 'SameSite=Lax';
 const loopback = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin);
+const piSandbox = staging && loopback;
+const cookiePolicy = piSandbox ? 'SameSite=None; Secure; Partitioned' :
+  httpsOrigin ? 'SameSite=Lax; Secure' : 'SameSite=Lax';
 if (!demo && !origin.startsWith('https://') && !(piSandbox && loopback)) throw new Error('Set SCOUT_ORIGIN to the public HTTPS origin.');
 if (demo && !loopback) throw new Error('Demo mode is local only.');
 if (demo && process.env.SCOUT_DB) throw new Error('Demo mode uses its own database. Omit SCOUT_DB.');
@@ -41,7 +42,7 @@ if (databaseUrl && process.env.SCOUT_DB) throw new Error('Choose DATABASE_URL or
 process.umask(0o077);
 if (!databaseUrl) mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 const piVerification = !demo && process.env.SCOUT_PI_VERIFY_MAINNET==='1';
-if (piVerification && piSandbox) throw new Error('Disable Pi Mainnet verification in Sandbox.');
+if (piVerification && staging) throw new Error('Disable Pi Mainnet verification in Sandbox.');
 const storage = demo ? null : objectStore();
 const autoArchive = !demo && process.env.SCOUT_EVIDENCE_AUTO_ARCHIVE==='1';
 if (autoArchive && !storage) throw new Error('Configure a private bucket to enable automatic evidence archiving.');
@@ -194,6 +195,12 @@ async function post(req,res,user,url) {
   const action = pathname.match(/^\/(assignment|claim|submission)\/([\da-f-]{36})\/([a-z-]+)$/);
   check(action,'Page not found.',404);
   const [,entity,id,verb] = action;
+  if (!demo && !staging && !piVerification && ['publish','claim','submit','reference'].includes(verb)) {
+    throw new InputError('Live work is paused until Pi verification is enabled.',409);
+  }
+  if (!demo && !staging && verb==='verify' && form.get('decision')==='paid') {
+    throw new InputError('Live results require verified Pi settlement.',409);
+  }
   if (entity === 'assignment') {
     if (verb === 'claim') return redirect(res,'/claim/'+await d.claim(user,id));
     if (verb === 'request') await d.requestPublication(user,id,form);
@@ -226,8 +233,8 @@ const server = createServer(async (req,res) => {
   res.setHeader('X-Content-Type-Options','nosniff');
   res.setHeader('Referrer-Policy','no-referrer');
   res.setHeader('Permissions-Policy','camera=(self), geolocation=(), microphone=()');
-  const frames = piSandbox ? 'https://sandbox.minepi.com' : "'none'";
-  res.setHeader('Content-Security-Policy',`default-src 'none'; script-src 'self' https://sdk.minepi.com; style-src 'self'; img-src 'self' blob:; connect-src 'self' https://*.minepi.com; form-action 'self'; frame-ancestors ${frames}; base-uri 'none'`);
+  const frames = piSandbox ? "'self' https://*.pinet.com https://*.minepi.com" : "'none'";
+  res.setHeader('Content-Security-Policy',`default-src 'none'; script-src 'self' https://sdk.minepi.com; style-src 'self'; img-src 'self' blob:; connect-src 'self' https://socialchain.app https://*.minepi.com; form-action 'self'; frame-ancestors ${frames}; base-uri 'none'`);
   res.setHeader('Cache-Control','no-store');
   if (origin.startsWith('https://')) res.setHeader('Strict-Transport-Security','max-age=31536000');
   try {
@@ -270,7 +277,7 @@ const server = createServer(async (req,res) => {
       res.setHeader('Content-Disposition','attachment; filename="scout-results.csv"');
       return reply(res,200,'text/csv; charset=utf-8',await csv(d,a.id));
     }
-    return reply(res,200,'text/html; charset=utf-8',await render(d,user,url,demo,piVerification));
+    return reply(res,200,'text/html; charset=utf-8',await render(d,user,url,demo,piVerification,piSandbox));
   } catch(error) {
     if (!(error instanceof InputError)) console.error({event:'request_error',type:error.name,code:error.code});
     const status = error instanceof InputError ? error.status : 500;

@@ -1,6 +1,6 @@
 # Scout
 
-Scout coordinates retail price, stock and public storefront checks across locations. Buyers agree on a batch, contributors submit a structured observation and photo, reviewers check the evidence, and buyers pay contributors directly.
+Scout helps retailers check a specific shelf price, stock level or public storefront before restocking. A local contributor submits a photo and observation for review. The buyer sees the result only after confirmed Pi payment.
 
 ## Run locally
 
@@ -25,8 +25,8 @@ The tests cover the contributor workflow, a last-slot race, private evidence and
 1. A buyer submits a pilot request. An operator checks the organization and agrees on the location, acceptance rubric, direct payment route and budget.
 2. The buyer drafts a batch using one of three templates and records the agreed commitment. An admin verifies the commitment and safe scope before publication. The slot count caps submissions, so rejected results may require a follow-up batch.
 3. Contributors acknowledge the safety rules, browse work by area and terms, and reserve one slot for up to two hours. The server stores timestamped, versioned observations and re-encoded photos. An exact match or similar visual fingerprint is shown to reviewers as a flag.
-4. Reviewers accept, request clarification or reject with a reason. A second reviewer handles an appeal. The buyer can see accepted evidence and export accepted observations.
-5. Following an external payment, the buyer enters a provider reference. An administrator checks the provider's independent record for the actual recipient and amount before recording it as paid. A reference alone leaves the payment awaiting confirmation. Available routes in the pilot are bank transfer in a supported reward currency and direct Pi transfer, subject to an actual agreed and tested route.
+4. Reviewers accept, request clarification or reject with a reason. A different reviewer handles appeals. A photo already used in an accepted result cannot support a second acceptance. Claim timing and task area are review cues. They cannot prove location or capture time.
+5. Buyers see an accepted status and settlement instructions. The observation, notes, photo and CSV row unlock only after confirmation. A pending hash does not unlock results. Local demos and isolated staging use simulated references only. Production requires verified direct Pi transfer. Scout cannot compel a buyer to pay.
 
 Scout keeps its own status records. It does not hold money, provide escrow, create transfers, or quote a fiat conversion rate.
 
@@ -60,11 +60,11 @@ The importer preserves IDs, assignment history, submissions, settlement records,
 
 ## Pi Mainnet settlement verification
 
-The integration reads Pi Mainnet records. Buyers continue to initiate transfers using their own wallets. Bank payments continue through manual reconciliation.
+Production reads Pi Mainnet records for wallet-to-wallet transfers. New rewards must be Pi. Existing fiat assignments cannot be published, claimed or settled here. Resolve old obligations with the pilot operator before migration. Live publication, claims, submissions and references are paused while Mainnet verification is off.
 
-Set `SCOUT_PI_VERIFY_MAINNET=1` only after running a live check with the intended wallet flow. A Scout admin confirms the payer and recipient wallets with both parties before the transfer. The buyer uses the exact Scout memo in a single native payment operation, then records the transaction hash. The verifier checks the final transaction, memo, time, sender, recipient, asset, and exact amount. A mismatch or unavailable provider leaves the payment pending. The app permanently reserves submitted references so a failed entry cannot be recycled on another submission.
+Set `SCOUT_PI_VERIFY_MAINNET=1` only after running a live check with the intended wallet flow. A Scout admin confirms the payer and recipient wallets with both parties before the transfer. The buyer uses the exact Scout memo in a single native payment operation, then records the transaction hash. The verifier checks the final transaction, memo, time, sender, recipient, asset, and exact amount. A mismatch or unavailable provider leaves the payment pending. The app permanently reserves submitted references so a failed entry cannot be recycled on another submission. Unbound legacy references cannot be manually marked paid in production.
 
-For details see [Pi’s official SDK network configuration](https://github.com/pi-apps/pi-nodejs/blob/main/.env.production) and [Pi Advanced Payments](https://developers.minepi.com/docs/accept-payment/PaymentsAdvanced). Scout does not use app-to-user payouts. Previously recorded unbound Pi references remain eligible for manual verification. If one is rejected, bind wallets before accepting a replacement once Mainnet verification is enabled.
+For details see [Pi’s official SDK network configuration](https://github.com/pi-apps/pi-nodejs/blob/main/.env.production) and [Pi Advanced Payments](https://developers.minepi.com/docs/accept-payment/PaymentsAdvanced). Scout does not use app-to-user payouts.
 
 ## Known operating limits
 
@@ -82,12 +82,16 @@ For a local Pi Sandbox session, leave `SCOUT_MODE` unset and use `SCOUT_PI_SANDB
 
 For a hosted domain, set `SCOUT_PI_VALIDATION_KEY` to the public token supplied by the Pi Developer Portal. Scout serves it at `/validation-key.txt`. Check that the public URL returns that exact token before triggering verification. See [Pi’s production app access instructions](https://developers.minepi.com/docs/build-first-app/Production).
 
-### Render free Sandbox
+### Render staging and local Sandbox
 
 [Deploy the Scout Blueprint](https://render.com/deploy?repo=https://github.com/Tajudeeen/scout) and review the two Free resources before applying it. It creates an isolated Docker web service and a private Render PostgreSQL database in Frankfurt. Scout uses Render's assigned HTTPS URL as its origin in Sandbox mode. Deploy updates manually and let the web service sleep between tests to conserve shared workspace hours.
 
-Use sample data. Render's free PostgreSQL database expires 30 days after creation. Configure the Pi Sandbox in the Developer Portal using the assigned HTTPS URL. If the portal requests domain verification, set `SCOUT_PI_VALIDATION_KEY` in the web service and redeploy. For evidence archiving, connect a separate private test bucket and set `SCOUT_EVIDENCE_AUTO_ARCHIVE=1`. Scout checks for staged photos on startup and every 30 seconds while the web service is running. It handles up to five photos per pass and retries after a failed write. The reviewer’s evidence panel shows whether the photo is staged or archived. Check that a signed-in reviewer can still open the photo after archiving and that a signed-out request is denied. The worker sends no wake-up requests to Render.
+Use sample data. Back up and migrate the expiring test database before judging. Keep SCOUT_PI_SANDBOX=1 on isolated staging only. Localhost uses Sandbox embedding and partitioned cookies. Hosted HTTPS uses Pi Browser mode and simulated settlement. Set only frontend_url for public deployment. Keep development_url local. Verify ownership using the validation endpoint and test sign-in at the returned PiNet address.
 
-The public homepage and task intake accept locations in any country. Enter the city and country in each task's area field, and set deadlines in UTC. For shelf checks, select the observed price currency separately from the contributor reward currency. Existing shelf-price records keep NGN, and existing deadlines keep their stored timestamps. Agree on availability and payment arrangements for the locations involved before publishing.
+Tasks use UTC deadlines. The shelf currency describes the observed price only. Rewards are always Pi.
 
-To assign test roles on Render without shell access, sign in through the registered Pi Sandbox, then revisit `/signin` to see your own verified Pi user ID. In the Sandbox web service's environment, set `SCOUT_PI_SANDBOX_ROLES` to a JSON object such as `{"first-test-uid":"buyer","second-test-uid":"reviewer","third-test-uid":"admin"}` and redeploy. Use distinct test accounts. The mapping only applies in Sandbox mode to identities verified by Pi, and removing a mapping removes its override on the next deployment. Manage live roles separately through the operator CLI.
+To assign test roles on Render without shell access, sign in in Pi Browser, then revisit `/signin` to see your own verified Pi user ID. In the staging web service's environment, set `SCOUT_PI_SANDBOX_ROLES` to a JSON object such as `{"first-test-uid":"buyer","second-test-uid":"reviewer","third-test-uid":"admin"}` and redeploy. Use distinct test accounts. The mapping only applies in Sandbox mode to identities verified by Pi, and removing a mapping removes its override on the next deployment. Manage live roles separately through the operator CLI.
+
+### Developer connection
+
+This project supplies the Pi MCP endpoint in `.codex/config.toml`. Authorize it in a trusted client with `codex mcp login pi`. Select the existing app before storing its ID. Never commit OAuth state, wallet credentials or domain tokens. Staging cannot be listed. Use a separate Production registration for listing. No native SDK payouts or escrow are implemented.
